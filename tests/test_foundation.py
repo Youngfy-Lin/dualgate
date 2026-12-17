@@ -312,6 +312,22 @@ class TestConfigAndProfiles(unittest.TestCase):
 
 
 class TestPolicySecurity(unittest.TestCase):
+    def test_posix_system_aliases_keep_reads_inside_the_same_workspace(self) -> None:
+        ops = _FakePosixOps()
+        ops.mkdir_p("/private/var/work/src")
+        ops.wf("/private/var/work/src/a.txt", "inside\r\n")
+        ops.wf("/private/var/outside.txt", "outside")
+        ops.ln("/private/var/work/src/link", "/private/var/outside.txt")
+        # Only the operating system prefix may be canonicalized, never user links.
+        with mock.patch.object(ops, "realpath", side_effect=lambda p: "/private/var" if p == "/var" else p):
+            for root in ("/var/work", "/private/var/work"):
+                for path in ("/var/work/src/a.txt", "/private/var/work/src/a.txt", "src/a.txt"):
+                    with self.subTest(root=root, path=path):
+                        self.assertEqual(safe_read_text(path, root, _posix_ops=ops), "inside\n")
+                for path in ("/var/outside.txt", "/var/work/../outside.txt", "/var/work/src/link"):
+                    with self.subTest(root=root, denied=path), self.assertRaises(SecurityViolationError):
+                        safe_read_text(path, root, _posix_ops=ops)
+
     def test_path_normalization_and_physical_overlap(self) -> None:
         self.assertEqual(normalize_rel_path("./src\\app.py"), "src/app.py")
         # reject drive-qualified paths hidden behind leading ./ or .\ prefixes
@@ -752,6 +768,27 @@ class TestAdversarialContainment(unittest.TestCase):
                 self.assertEqual((rt(sub / "target.txt"), rt(ext / ".tmp-adv-match"), rt(ext / "target.txt")), ("INSIDE_NEW", "EXT_MATCHING_TMP", "EXT_DEST_SENTINEL"))
 
     @unittest.skipUnless(os.name == "nt", "Windows NT handle-anchored kernel tests")
+    def test_windows_private_creation_declares_owner_and_checks_readback(self) -> None:
+        import ctypes
+
+        # A protected DACL alone still lets Windows pick the token's default owner.
+        with policy_mod._nt_private_sd(0o600) as descriptor:
+            owner = ctypes.c_void_p()
+            defaulted = ctypes.wintypes.BOOL()
+            self.assertTrue(policy_mod._adv.GetSecurityDescriptorOwner(
+                descriptor, ctypes.byref(owner), ctypes.byref(defaulted)
+            ))
+            self.assertTrue(owner.value is not None and not defaulted.value)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            private = root / "state.json"
+            atomic_write(private, "{}", mode=0o600, trusted_root=root)
+            self.assertEqual(policy_mod.safe_read_bytes_anchored(private, trusted_root=root, require_private=True), b"{}")
+            with mock.patch.object(policy_mod, "_nt_owner_sid", return_value="S-1-0-0"):
+                with self.assertRaisesRegex(SecurityViolationError, "owner SID mismatch"):
+                    policy_mod.safe_read_bytes_anchored(private, trusted_root=root, require_private=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows NT handle-anchored kernel tests")
     def test_final_p0_001_002_003_005_windows_nt_hardening(self) -> None:
         import ctypes
 
@@ -780,7 +817,7 @@ class TestAdversarialContainment(unittest.TestCase):
                 self._deny(lambda: compute_scope_fingerprint(ws, ["sub/raw.bin"], _hook=lambda st, _i: rmap.__setitem__("raw.bin", "") if st == "before_fingerprint_read" else None))
 
             perm_dir, owner_sid, perm_sd = base / "permissive_parent", policy_mod._nt_owner_sid(), ctypes.c_void_p()
-            assert policy_mod._adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(f"D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;{owner_sid})", 1, ctypes.byref(perm_sd), None)
+            assert policy_mod._adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(f"O:{owner_sid}D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;{owner_sid})", 1, ctypes.byref(perm_sd), None)
             try:
                 self._nt_mk_perm(perm_dir, base, perm_sd, is_dir=True)
                 naive = perm_dir / "naive.txt"
@@ -800,7 +837,7 @@ class TestAdversarialContainment(unittest.TestCase):
 
             # structured Win32 ACL verifier rejects conditional/callback non-owner grant (XA) while accepting owner-only
             cond_sd = ctypes.c_void_p()
-            cond_sddl = f'D:P(A;;FA;;;{owner_sid})(XA;;FR;;;WD;(@User.Department == "a;b;c;d;e;f"))'
+            cond_sddl = f'O:{owner_sid}D:P(A;;FA;;;{owner_sid})(XA;;FR;;;WD;(@User.Department == "a;b;c;d;e;f"))'
             self.assertTrue(bool(policy_mod._adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(cond_sddl, 1, ctypes.byref(cond_sd), None)))
             try:
                 cond_file = perm_dir / "cond_xa.token"

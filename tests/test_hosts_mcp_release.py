@@ -18,12 +18,27 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from dualgate.hosts import HookCore, check_git_pre_commit, handle_antigravity_event, handle_claude_code_event  # noqa: E402
 from dualgate.hosts.antigravity import _extract_patch_targets  # noqa: E402
-from dualgate.hosts.core import _is_path_within_scope  # noqa: E402
+from dualgate.hosts.core import _is_path_within_scope, _is_trusted_system_binary  # noqa: E402
 from dualgate.hosts.installer import install_host_integrations  # noqa: E402
 from dualgate.orchestrator import Orchestrator  # noqa: E402
 from dualgate.policy import atomic_write as real_atomic_write  # noqa: E402
 from dualgate.scheduler import acquire_lease  # noqa: E402
 from dualgate.state import bind_conversation_task, read_json, write_json  # noqa: E402
+
+
+def _directory_link(target: Path, link: Path) -> None:
+    if os.name != "nt":
+        os.symlink(target, link, target_is_directory=True)
+        return
+    # Use a native error code instead of parsing localized mklink output.
+    import _winapi
+
+    try:
+        _winapi.CreateJunction(str(target), str(link))
+    except OSError as exc:
+        if exc.winerror not in (5, 1314):  # access denied / privilege not held
+            raise
+        raise unittest.SkipTest(f"Windows junction creation denied (WinError {exc.winerror})") from exc
 
 
 def _load_audit_module():
@@ -153,6 +168,8 @@ class TestHostsAndInstaller(unittest.TestCase):
                 cc_cmd = handle_claude_code_event(core, "PreToolUse", {"session_id": "conv-main", "tool_name": "Bash", "tool_input": {"command": cmd}})
                 self.assertEqual(cc_cmd["hookSpecificOutput"]["permissionDecision"], "deny", f"CC expected deny in PLANNING: {cmd}")
 
+            # Check executable provenance separately from argument handling.
+            self.assertTrue(_is_trusted_system_binary("git", ws), "PATH Git is outside the trusted system locations or writable")
             # Safe read-only git inspection commands allowed in PLANNING
             for ok_git in ("git -C . status", "git --no-pager diff", "git log -n 3"):
                 res = handle_antigravity_event(core, "PreToolUse", {"conversationId": "conv-main", "toolName": "run_command", "toolArgs": {"CommandLine": ok_git}})
@@ -316,6 +333,7 @@ class TestHostsAndInstaller(unittest.TestCase):
                 else (shutil.which("cat") or "/bin/sh")
             )
             with mock.patch("dualgate.hosts.core.shutil.which", return_value=trusted_bin):
+                self.assertTrue(_is_trusted_system_binary("cat", ws), "Worker fixture did not resolve to a trusted system binary")
                 for bad_wcmd in (
                     'cat "$DG_TARGET"',
                     "grep -R x pkg",
@@ -357,19 +375,15 @@ class TestHostsAndInstaller(unittest.TestCase):
             (ws / "src").mkdir(parents=True)
             outside.mkdir()
             (outside / "ext.py").write_text("ext = 1\n", encoding="utf-8")
-            target_p: Path | None = None
-            link_p = ws / "src" / "link.py"
+            target_p = ws / "src" / "link.py"
             try:
-                os.symlink(outside / "ext.py", link_p)
-                target_p = link_p
-            except (OSError, NotImplementedError):
-                if os.name == "nt":
-                    junc = ws / "src" / "link_dir"
-                    res = sp.run(["cmd", "/c", "mklink", "/J", str(junc), str(outside)], capture_output=True)
-                    if res.returncode == 0:
-                        target_p = junc / "ext.py"
-            if target_p is None:
-                self.skipTest("Platform/account does not permit symlink or directory junction creation")
+                os.symlink(outside / "ext.py", target_p)
+            except OSError as exc:
+                if os.name != "nt" or exc.winerror not in (5, 1314):
+                    raise
+                junction = ws / "src" / "link_dir"
+                _directory_link(outside, junction)
+                target_p = junction / "ext.py"
             core = HookCore(ws, runs_dir=runs)
             sym_res = handle_antigravity_event(core, "PreToolUse", {"conversationId": "conv-main", "toolName": "write_file", "toolArgs": {"Path": str(target_p)}})
             self.assertEqual(sym_res["decision"], "deny")
@@ -491,7 +505,16 @@ class TestStdioMcpServerAndAudit(unittest.TestCase):
             self.assertGreaterEqual(len(replies[1]["result"]["tools"]), 15)
             prof_res = json.loads(replies[2]["result"]["content"][0]["text"])
             self.assertIn("claude-opus", prof_res["profiles"])
-            begin_res = json.loads(replies[3]["result"]["content"][0]["text"])
+            begin = replies[3]["result"]
+            self.assertEqual(len(begin["content"]), 1)
+            self.assertEqual(begin["content"][0]["type"], "text")
+            text = begin["content"][0]["text"]
+            if begin["isError"]:
+                category = text.partition(":")[0]
+                if category not in {"SecurityViolationError", "PermissionError", "ValueError", "OSError"}:
+                    category = "tool error"
+                self.fail(f"dualgate_begin failed before producing JSON ({category})")
+            begin_res = json.loads(text)
             self.assertEqual(begin_res["phase"], "PLANNING")
 
             # Content-Length framing + subagent control-tool refusal
@@ -616,99 +639,66 @@ class TestStdioMcpServerAndAudit(unittest.TestCase):
             self.assertFalse(bad_rep["ok"])
             self.assertTrue(any(v["rule"] == "raw_secret_token" for v in bad_rep["violations"]))
 
-    def test_s3_audit_containment_and_replacement_races(self) -> None:
-        audit_mod = _load_audit_module()
+    def test_ci_uses_only_the_public_release_audit(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("scripts/audit_public_release.py --root .", ci_text)
         self.assertNotIn("--strict-maintainer", ci_text)
         self.assertNotIn("--terms-file", ci_text)
 
-        # Separate fixtures for directory junction/symlink, file symlink, and lstat->open/scandir replacement races
+    def test_audit_rejects_directory_link_without_reading_external_files(self) -> None:
+        audit = _load_audit_module()
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            ext_dir = base / "external"
-            ext_dir.mkdir()
-            ext_file = ext_dir / "secret.txt"
-            ext_file.write_text("sk-" + "a" * 24 + "\n", encoding="utf-8")
+            repo, outside = Path(tmp) / "repo", Path(tmp) / "outside"
+            repo.mkdir()
+            outside.mkdir()
+            (repo / "clean.txt").write_text("hello\n", encoding="utf-8")
+            (outside / "secret.txt").write_text("sk-" + "a" * 24, encoding="utf-8")
+            _directory_link(outside, repo / "link")
+            report = audit.audit_repository(repo)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["scanned_files"], 1)
+            self.assertEqual({v["rule"] for v in report["violations"]}, {"forbidden_symlink"})
 
-            # 1) Directory link / Windows junction-only fixture
-            dir_repo = base / "dir_repo"
-            dir_repo.mkdir()
-            (dir_repo / "clean.txt").write_text("hello\n", encoding="utf-8")
-            dir_link_ok = False
-            if os.name == "nt":
-                res_j = sp.run(["cmd", "/c", "mklink", "/J", str(dir_repo / "ext_junction"), str(ext_dir)], capture_output=True)
-                dir_link_ok = res_j.returncode == 0
-            else:
-                os.symlink(ext_dir, dir_repo / "ext_dir_link")
-                dir_link_ok = True
-            self.assertTrue(dir_link_ok)
-            d_rep = audit_mod.audit_repository(dir_repo)
-            self.assertFalse(d_rep["ok"])
-            self.assertTrue(any(v["rule"] == "forbidden_symlink" for v in d_rep["violations"]))
-            self.assertFalse(any(v["rule"] == "raw_secret_token" for v in d_rep["violations"]))
+    def test_s3_audit_containment_and_replacement_races(self) -> None:
+        audit = _load_audit_module()
+        # Type swaps run even when this account cannot create links.
+        for kind in ("root", "dir", "file"):
+            for as_link in (False, True):
+                with self.subTest(kind=kind, as_link=as_link), tempfile.TemporaryDirectory() as tmp:
+                    repo, outside = Path(tmp) / "repo", Path(tmp) / "outside"
+                    repo.mkdir()
+                    outside.mkdir()
+                    secret = outside / "secret.txt"
+                    secret.write_text("sk-" + "a" * 24, encoding="utf-8")
+                    if kind == "dir":
+                        (repo / "sub").mkdir()
+                    elif kind == "file":
+                        (repo / "target.txt").write_text("safe", encoding="utf-8")
 
-            # 2) Deterministic replacement race: directory swapped for junction/symlink between lstat and directory open/scandir
-            race_dir_repo = base / "race_dir_repo"
-            (race_dir_repo / "sub").mkdir(parents=True)
-            (race_dir_repo / "sub" / "ok.txt").write_text("ok\n", encoding="utf-8")
+                    def swap(entry: str, path: Path) -> None:
+                        if entry != kind:
+                            return
+                        if kind == "file":
+                            path.unlink()
+                        else:
+                            path.rmdir()
+                        if as_link:
+                            if kind == "file" and os.name != "nt":
+                                os.symlink(secret, path)
+                            else:
+                                _directory_link(outside, path)
+                        elif kind == "file":
+                            path.mkdir()
+                        else:
+                            path.write_text("changed", encoding="utf-8")
 
-            def _swap_dir(kind: str, p: Path) -> None:
-                if kind == "dir" and p.name == "sub":
-                    shutil.rmtree(p)
-                    if os.name == "nt":
-                        sp.run(["cmd", "/c", "mklink", "/J", str(p), str(ext_dir)], capture_output=True, check=True)
-                    else:
-                        os.symlink(ext_dir, p)
-
-            r_dir_rep = audit_mod.audit_repository(race_dir_repo, _after_lstat_hook=_swap_dir)
-            self.assertFalse(r_dir_rep["ok"])
-            self.assertTrue(any(v["rule"] in ("forbidden_symlink", "containment_error") for v in r_dir_rep["violations"]))
-            self.assertFalse(any(v["rule"] == "raw_secret_token" for v in r_dir_rep["violations"]))
-
-            # 3) Deterministic replacement race: regular file swapped between lstat and file open (native symlink or Win32 reparse handle mock)
-            race_file_repo = base / "race_file_repo"
-            race_file_repo.mkdir()
-            (race_file_repo / "target.txt").write_text("safe\n", encoding="utf-8")
-            if os.name == "nt":
-                # Exercise Windows open-handle reparse rejection deterministically even without SeCreateSymbolicLinkPrivilege
-                def _swap_win_file(kind: str, p: Path) -> None:
-                    if kind == "file" and p.name == "target.txt":
-                        p.unlink()
-                        sp.run(["cmd", "/c", "mklink", "/J", str(p), str(ext_dir)], capture_output=True, check=True)
-
-                r_file_rep = audit_mod.audit_repository(race_file_repo, _after_lstat_hook=_swap_win_file)
-                self.assertFalse(r_file_rep["ok"])
-                self.assertTrue(any(v["rule"] in ("forbidden_symlink", "containment_error") for v in r_file_rep["violations"]))
-                self.assertFalse(any(v["rule"] == "raw_secret_token" for v in r_file_rep["violations"]))
-            else:
-                def _swap_posix_file(kind: str, p: Path) -> None:
-                    if kind == "file" and p.name == "target.txt":
-                        p.unlink()
-                        os.symlink(ext_file, p)
-
-                r_file_rep = audit_mod.audit_repository(race_file_repo, _after_lstat_hook=_swap_posix_file)
-                self.assertFalse(r_file_rep["ok"])
-                self.assertTrue(any(v["rule"] in ("forbidden_symlink", "containment_error") for v in r_file_rep["violations"]))
-                self.assertFalse(any(v["rule"] == "raw_secret_token" for v in r_file_rep["violations"]))
-
-            # 4) Deterministic root replacement race: root swapped for external link/junction between initial lstat and handle open
-            race_root = base / "race_root"
-            race_root.mkdir()
-            (race_root / "ok.txt").write_text("ok\n", encoding="utf-8")
-
-            def _swap_root(kind: str, p: Path) -> None:
-                if kind == "root":
-                    shutil.rmtree(p)
-                    if os.name == "nt":
-                        sp.run(["cmd", "/c", "mklink", "/J", str(p), str(ext_dir)], capture_output=True, check=True)
-                    else:
-                        os.symlink(ext_dir, p)
-
-            r_root_rep = audit_mod.audit_repository(race_root, _after_lstat_hook=_swap_root)
-            self.assertFalse(r_root_rep["ok"])
-            self.assertEqual(r_root_rep["scanned_files"], 0)
-            self.assertTrue(any(v["rule"] in ("forbidden_symlink", "containment_error") for v in r_root_rep["violations"]))
+                    report = audit.audit_repository(repo, _after_lstat_hook=swap)
+                    self.assertFalse(report["ok"])
+                    rules = {v["rule"] for v in report["violations"]}
+                    self.assertTrue(rules & {"forbidden_symlink", "containment_error"})
+                    self.assertNotIn("raw_secret_token", rules)
+                    if kind == "root":
+                        self.assertEqual(report["scanned_files"], 0)
 
 
 class TestPublicAuditPolicy(unittest.TestCase):

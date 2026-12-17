@@ -222,8 +222,10 @@ if os.name == "nt":
     @contextlib.contextmanager
     def _nt_private_sd(mode: int) -> Iterator[c_void_p | None]:
         if mode & 0o077: yield None; return
+        # The token's default owner can be a group. Set the same user we verify on the handle.
+        owner = _nt_owner_sid()
         sd_ptr = _VP()
-        if not _adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(f"D:P(A;;FA;;;{_nt_owner_sid()})", 1, ctypes.byref(sd_ptr), None):
+        if not _adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(f"O:{owner}D:P(A;;FA;;;{owner})", 1, ctypes.byref(sd_ptr), None):
             raise SecurityViolationError("Owner SD build failed")
         try: yield sd_ptr
         finally: _k32.LocalFree(sd_ptr)
@@ -974,10 +976,18 @@ def canonicalize_physical_scope_path(ws_root: Path | str, rel_path: str, *, expe
 
 
 def safe_read_text(path: Path | str, root: Path | str, *, _hook: _Hk = None, _posix_ops: Any = None) -> str:
-    if _posix_ops is not None:
-        rp, _ = _posix_validate_root(root, _posix_ops, _hook=_hook)
+    if _use_posix(_posix_ops):
+        ops = _pops(_posix_ops)
+        rp, _ = _posix_validate_root(root, ops, _hook=_hook)
         s = str(path).replace("\\", "/")
-        rel = normalize_rel_path((PurePosixPath(s) if s.startswith("/") else (rp / normalize_rel_path(s))).relative_to(rp).as_posix())
+        if s.startswith("/"):
+            # Match the root's system aliases without resolving links inside the workspace.
+            absolute = PurePosixPath(_posix_canonical_str(s, ops))
+            try:
+                s = absolute.relative_to(rp).as_posix()
+            except ValueError as exc:
+                raise SecurityViolationError(f"Outside root: {path}") from exc
+        rel = normalize_rel_path(s)
         target, troot = str(rp / rel), str(rp)
     else:
         ws_real, raw_r, p = verify_trusted_workspace_root(root, _hook=_hook), Path(os.path.abspath(str(root))), Path(path)
