@@ -73,9 +73,13 @@ def check_wheel(*, offline: bool) -> None:
         for entry in ((cli,), (python, "-I", "-B", "-m", "dualgate")):
             if run(*entry, "--version") != f"dualgate {version}" or "plan-review" not in run(*entry, "--help"):
                 raise RuntimeError("Entry point failed the version or help check")
+            for lang, heading in (("en", "Goal"), ("zh", "目标"), ("ja", "目的")):
+                draft = run(*entry, "scaffold-plan", "--lang", lang)
+                if not draft.startswith(f"## 1. {heading}\n") or draft.count("[[dualgate:") != 9:
+                    raise RuntimeError(f"Unexpected {lang} plan template")
         if list(work.iterdir()):
             raise RuntimeError("Read-only CLI commands created workspace state")
-        print(f"Verified installed DualGate {version}, entry points, license and review schema")
+        print(f"Verified installed DualGate {version}, entry points, three templates, license and review schema")
 
 
 if __name__ == "__main__":

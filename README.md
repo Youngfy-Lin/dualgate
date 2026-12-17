@@ -1,11 +1,8 @@
 # DualGate
 
-DualGate coordinates an implementation agent and an independent reviewer. For level 2 and 3 tasks it records a plan review before implementation, checks local validation against the current files, then requires a final review and explicit sign-off. The CLI, host hooks and stdio MCP server share the same local task state.
+DualGate helps teams using coding agents agree on a plan before editing and sign off on the files that passed validation. The implementation agent and an independent reviewer work from the same scope and acceptance criteria. A person checks what will leave the workspace at each review.
 
-- Define a write scope and acceptance criteria. Reviewers check off the files they examined. Changes to an approved plan or reviewed files can require a new review.
-- Inspect the exact packet before sending. Large reviews can use diffs or multiple shards under a single approval. Review budgets apply across attempts.
-- Route requests, recognize pauses and check nine-section plans in English, Chinese and Japanese. Text files use UTF-8.
-- Coordinate workers through scoped leases and a dependency graph. See the [security boundaries](SECURITY.md) before using a live reviewer.
+**Start locally** with the [offline demo](#try-it-offline). To create your own plan, [install the CLI](#install-and-explore-the-cli) and [print a draft](#draft-a-plan). See the [1.1.0 changes](CHANGELOG.md) and [security boundaries](SECURITY.md).
 
 ## Try it offline
 
@@ -24,9 +21,38 @@ final review (simulated) -> AWAIT_SIGNOFF
 example sign-off -> DONE
 ```
 
+## Choose a review level
+
+```mermaid
+flowchart TD
+    R{Route the request}
+    R -->|L0| Q[Answer without creating a task]
+    R -->|L1| D[Edit ordinary documentation]
+    D --> V[Validate locally and sign off]
+    R -->|L2 or L3| P[Plan and acceptance criteria]
+    P --> A[Preview and authorize plan review]
+    A -->|Approved| W[READY - edit within scope]
+    W --> T[Run validation on current files]
+    T --> F[Preview and authorize final review]
+    F -->|Approved| S[AWAIT_SIGNOFF - verify evidence]
+    S -->|Accept the snapshot| E[DONE]
+    S -->|Files changed| T
+```
+
+| Level | Example request and scope | What happens |
+| --- | --- | --- |
+| L0 | Explain the token bucket | Answer directly, without a task. |
+| L1 | Fix a typo in the documentation · `docs/usage.md` | Validate locally and sign off. Protected paths and high-impact changes can raise the level. |
+| L2 | Implement a token bucket · `limiter.py` | Review the plan, implement, validate, review the result and accept the snapshot. |
+| L3 | Implement a database migration · `migrate.py` | Flag the higher risk and follow both review stages. |
+
+The table shows examples with default settings. `route` classifies a request without creating a task. The CLI, host hooks and stdio MCP server share local task state. Workers use scoped leases and a dependency graph.
+
+For L2 and L3, changing the approved plan requires a new plan review. If you edit a reviewed file while waiting for sign-off, the task becomes `STALE`. Validate the new files and repeat the final review before accepting. Reviewers account for the files they examined. A single approval can cover multiple previewed shards, and review budgets apply across attempts.
+
 ## Install and explore the CLI
 
-In your Python environment, install the project in editable mode. Building the package requires setuptools 77.0.3 or later.
+From a checkout, run `python -m pip install .` in a Python 3.10+ environment. For development, use the editable install below. The build requires setuptools 77.0.3 or later. The runtime has no third-party Python dependencies.
 
 ```sh
 python -m pip install -e .
@@ -38,6 +64,22 @@ python -B -m dualgate profile show standard
 ```
 
 The installation also exposes the `dualgate` command. To run from a checkout without installation, set `PYTHONPATH` in the current shell before using `python -B -m dualgate`. Use `export PYTHONPATH="$PWD/src"` in Bash or `$env:PYTHONPATH = (Resolve-Path ./src).Path` in PowerShell.
+
+## Draft a plan
+
+```sh
+dualgate scaffold-plan
+dualgate scaffold-plan --lang zh
+dualgate scaffold-plan --lang ja
+```
+
+The default language is English. Each command prints nine UTF-8 Markdown sections to standard output. It works in an empty directory without configuration, task state, a reviewer or a network connection. Copy the output into your editor. Replace **each entire marker**, including its brackets, with your own content.
+
+```text
+[[dualgate:goal | Who needs this change and what should they be able to do?]]
+```
+
+For example, replace that line with “Allow short bursts while limiting sustained work to a fixed rate.” Save unfinished drafts locally. Both `write-plan` and the MCP tool `dualgate_write_plan` reject markers that remain in a submission. Supply the [acceptance criteria](examples/limiter/ac.json) separately via `set-ac`. See the [plan walkthrough](docs/plans.md) for a runnable example that stops before any external send.
 
 ## Configure a reviewer
 
@@ -68,7 +110,7 @@ Follow the [PowerShell walkthrough](docs/live-review.md) for the same example wi
 
 ## Integrate a host
 
-Preview the proposed files and ignore warnings inside your target project. Remove `--dry-run` only after checking the output.
+Preview the proposed files and check warnings about missing Git ignore rules in your target project. Remove `--dry-run` only after checking the output.
 
 ```sh
 python -B -m dualgate init --host all --target . --dry-run
@@ -87,6 +129,7 @@ The installer reports missing ignores and leaves Git settings unchanged. The gen
 ```sh
 python -B scripts/audit_public_release.py --root .
 python -B -m unittest discover -s tests -v
+python -B scripts/check_wheel.py
 ```
 
 [Contributing](CONTRIBUTING.md) covers portable fixtures, PR checks and the separate maintainer audit. Report suspected vulnerabilities [privately](SECURITY.md#reporting-a-vulnerability).

@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .i18n import PLAN_SECTION_PATTERNS
+from .plan_template import require_filled_template
 from .policy import SecurityViolationError, canonical_json, require, require_outbound_path, safe_outbound_text
 
 PROTOCOL_VERSION = "2.2"
@@ -88,6 +89,12 @@ class ReviewerExecutionError(RuntimeError):
 
 def validate_plan_sections(plan_md: str) -> list[str]:
     return [name for name, pat in PLAN_SECTION_PATTERNS if not pat.search(plan_md or "")]
+
+
+def require_complete_plan(plan_md: str) -> None:
+    missing = validate_plan_sections(plan_md)
+    require(not missing, f"plan.md missing required sections: {', '.join(missing)}")
+    require_filled_template(plan_md)
 
 
 def _project_review_history(previous: dict[str, Any] | None, open_issues: list[dict[str, Any]] | None) -> dict[str, Any]:
@@ -304,8 +311,7 @@ def build_plan_review_packet(
     max_chars: int = 64000,
     security_cfg: Any = None,
 ) -> str:
-    missing = validate_plan_sections(plan_md)
-    require(not missing, f"plan.md missing required sections: {', '.join(missing)}")
+    require_complete_plan(plan_md)
     require(bool(acceptance_criteria), "acceptance_criteria cannot be empty")
     for path in task_obj.get("write_scope", []):
         require_outbound_path(path, security_cfg)
@@ -358,6 +364,7 @@ def final_review_body(
     shard_info: dict[str, Any] | None = None,
     global_architecture_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    require_filled_template(plan_md)
     require(bool(approved_plan_sha256), "Missing approved_plan_sha256")
     for path in actual_modified_scope:
         require_outbound_path(path, security_cfg)

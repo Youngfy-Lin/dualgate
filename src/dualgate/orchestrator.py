@@ -59,7 +59,7 @@ from .reviewer import (
     extract_packet_payloads,
     p0_confirmations,
     parse_review_verdict,
-    validate_plan_sections,
+    require_complete_plan,
 )
 from .router import route_prompt
 from .scheduler import (
@@ -260,8 +260,7 @@ class Orchestrator:
     def write_plan(self, task_id: str, plan_md: str) -> dict[str, Any]:
         d = task_dir_for(task_id, self.runs_dir)
         safe_outbound_text(plan_md, label="plan_md", security_cfg=self.config.security)
-        missing = validate_plan_sections(plan_md)
-        require(not missing, f"plan.md missing required sections: {', '.join(missing)}")
+        require_complete_plan(plan_md)
         with file_lock(self._task_lock(task_id)):
             atomic_write(d / "plan.md", plan_md.strip() + "\n", mode=0o600)
             eff, t, s = compute_effective_state(d)

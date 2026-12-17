@@ -13,6 +13,7 @@ from . import __version__
 from .config import active_profile_config, load_config, recipient_id, save_active_profile
 from .i18n import ensure_utf8_stdio
 from .orchestrator import Orchestrator, resolve_runs_dir
+from .plan_template import PLAN_LANGUAGES, scaffold_plan
 from .policy import SecurityViolationError
 from .reviewer import ReviewNotSentError, ReviewerExecutionError, ReviewerUnavailableError, SandboxEnvironmentError
 from .router import route_prompt
@@ -70,6 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runs-dir", help="Override state runs directory")
     p.add_argument("--profile", help="Override active tier profile for this invocation")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    template = sub.add_parser("scaffold-plan", help="Print a nine-section Markdown draft without creating a task")
+    template.add_argument("--lang", choices=PLAN_LANGUAGES, default="en", help="Draft language (default: en)")
 
     p_prof = sub.add_parser("profile", help="Inspect or switch reviewer tier profiles")
     psub = p_prof.add_subparsers(dest="profile_cmd", required=True)
@@ -211,6 +215,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
+    if args.cmd == "scaffold-plan":
+        sys.stdout.write(scaffold_plan(args.lang))
+        return 0
+
     ws_root = Path(args.workspace_root).resolve() if args.workspace_root else Path.cwd().resolve()
 
     try:

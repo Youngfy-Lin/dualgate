@@ -4,6 +4,8 @@ This walkthrough uses PowerShell from the repository root. Install DualGate or s
 
 The two `--send` commands transmit data to the selected provider and can incur charges. Run one block at a time. Stop on errors or an unexpected phase. For a fully local run use the [offline demo](../examples/limiter/demo.py).
 
+To practice with a draft first, see [From a draft to a local preview](plans.md). The steps below start a new task using the completed example. In PowerShell, keep piped input and output in UTF-8 when using multilingual text.
+
 ## Prepare the task
 
 Use a new temporary project so that its task state stays outside the checkout. The sample inputs live in [examples/limiter](../examples/limiter/).
@@ -69,7 +71,7 @@ $status | Format-List phase,snapshot,validation_status,next_action
 Get-Content -Raw -Encoding UTF8 "$sample/signoff.txt"
 ```
 
-If the review requests changes, follow `next_action` and resolve outstanding issues. Revalidate changes and repeat the affected preview and approval steps. Use the sample ledger only if both acceptance statements match the actual evidence and the task is in `AWAIT_SIGNOFF`.
+If the approved plan changes, return to plan review. If files change after the final review, a `STALE` result requires fresh validation and a new final review. If the review requests changes, follow `next_action` and resolve outstanding issues. Revalidate changes and repeat the affected preview and approval steps. Use the sample ledger only if both acceptance statements match the actual evidence and the task is in `AWAIT_SIGNOFF`.
 
 ```powershell
 Get-Content -Raw -Encoding UTF8 "$sample/signoff.txt" | python -B -m dualgate accept $task --snapshot $status.snapshot
