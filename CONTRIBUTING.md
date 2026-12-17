@@ -14,7 +14,10 @@ From the repository root, run the same public checks as [CI](.github/workflows/c
 ```sh
 python -B scripts/audit_public_release.py --root .
 python -B -m unittest discover -s tests -v
+python -B scripts/check_wheel.py
 ```
+
+The wheel check uses a temporary build directory and a fresh virtual environment. It requires pip and venv. Use `python -B scripts/check_wheel.py --offline` with setuptools 77.0.3 or later already installed to avoid downloading build tools.
 
 The public audit checks the working copies of tracked files and untracked files visible to Git. It skips ignored local files. It does not inspect a separate staged version, commit identities or history. Review the actual changes you intend to submit. A directory without Git metadata is scanned as a snapshot.
 

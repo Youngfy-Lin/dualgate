@@ -1,18 +1,40 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "dualgate"
-version = "0.1.0"
+dynamic = ["version"]
+authors = [{name = "DualGate Contributors"}]
+keywords = ["code-review", "coding-agents", "mcp", "validation", "git-hooks"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
 description = "Deterministic multi-platform dual-agent review gate and orchestrator"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/Youngfy-Lin/dualgate"
+Issues = "https://github.com/Youngfy-Lin/dualgate/issues"
+Documentation = "https://github.com/Youngfy-Lin/dualgate#readme"
+
 [project.scripts]
 dualgate = "dualgate.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "dualgate.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

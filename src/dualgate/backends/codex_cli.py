@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .. import __version__
 from ..config import ProfileConfig, SecurityConfig
 from ..policy import safe_outbound_text
 from ..reviewer import (
@@ -112,7 +113,7 @@ def _initialize_app_server_probe(binary: str, cwd: Path, env: dict[str, str], ti
     args = [binary, "-a", "never", "app-server", "--listen", "stdio://"]
     for flag in DISABLED_CODEX_FEATURES:
         args.extend(["--disable", flag])
-    hello = {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "dualgate_probe", "title": "DualGate startup check", "version": "0.1.0"}}}
+    hello = {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "dualgate_probe", "title": "DualGate startup check", "version": __version__}}}
     with tempfile.TemporaryFile(dir=cwd) as log, sp.Popen(args, cwd=cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=log) as proc:
         timer = threading.Timer(timeout_s, proc.kill)
         timer.start()

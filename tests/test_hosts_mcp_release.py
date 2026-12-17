@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from dualgate import __version__  # noqa: E402
 from dualgate.hosts import HookCore, check_git_pre_commit, handle_antigravity_event, handle_claude_code_event  # noqa: E402
 from dualgate.hosts.antigravity import _extract_patch_targets  # noqa: E402
 from dualgate.hosts.core import (  # noqa: E402
@@ -461,6 +462,10 @@ class TestHostsAndInstaller(unittest.TestCase):
             self.assertIn(marker_quote_hook, merged["hooks"]["PreToolUse"])
             self.assertEqual(len(merged["hooks"]["PreToolUse"]), 4)
             self.assertEqual(modes[".githooks/pre-commit"], 0o755)
+            hook = ws / ".githooks" / "pre-commit"
+            self.assertEqual(hook.read_bytes(), b"#!/usr/bin/env sh\npython -B -m dualgate hook --host git-pre-commit PreCommit\n")
+            if os.name == "posix":
+                self.assertTrue(os.access(hook, os.X_OK))
             self.assertEqual(modes[".claude/settings.json"], 0o644)
             self.assertEqual(modes[".agents/hooks.json"], 0o644)
             self.assertEqual(modes[".codex/config.toml"], 0o644)
@@ -527,7 +532,7 @@ class TestStdioMcpServerAndAudit(unittest.TestCase):
                 ],
                 framing="jsonl",
             )
-            self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "dualgate")
+            self.assertEqual(replies[0]["result"]["serverInfo"], {"name": "dualgate", "version": __version__})
             self.assertGreaterEqual(len(replies[1]["result"]["tools"]), 15)
             prof_res = json.loads(replies[2]["result"]["content"][0]["text"])
             self.assertIn("claude-opus", prof_res["profiles"])

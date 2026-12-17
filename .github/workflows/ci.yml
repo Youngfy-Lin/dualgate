@@ -29,3 +29,5 @@ jobs:
         run: python -B scripts/audit_public_release.py --root .
       - name: Run Unit and Integration Tests
         run: python -B -m unittest discover -s tests -v
+      - name: Verify an isolated wheel installation
+        run: python -B scripts/check_wheel.py

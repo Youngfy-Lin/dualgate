@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 
+from . import __version__
 from .config import active_profile_config, load_config, recipient_id, save_active_profile
 from .i18n import ensure_utf8_stdio
 from .orchestrator import Orchestrator, resolve_runs_dir
@@ -64,6 +65,7 @@ def _csv(raw: str | None) -> list[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dualgate", description="DualGate multi-platform dual-agent review orchestrator")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--workspace-root", help="Workspace root directory (default: cwd)")
     p.add_argument("--runs-dir", help="Override state runs directory")
     p.add_argument("--profile", help="Override active tier profile for this invocation")

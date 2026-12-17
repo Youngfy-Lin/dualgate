@@ -26,10 +26,11 @@ example sign-off -> DONE
 
 ## Install and explore the CLI
 
-In your Python environment, install the project in editable mode. Building the package requires setuptools 64 or later.
+In your Python environment, install the project in editable mode. Building the package requires setuptools 77.0.3 or later.
 
 ```sh
 python -m pip install -e .
+dualgate --version
 python -B -m dualgate --help
 python -B -m dualgate route --text "Implement a token bucket" --scope limiter.py
 python -B -m dualgate profile list

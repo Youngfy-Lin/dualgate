@@ -18,8 +18,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from dualgate import __version__  # noqa: E402
 from dualgate.backends.claude_cli import ClaudeCliBackend  # noqa: E402
-from dualgate.backends.codex_cli import CodexCliBackend, resolve_codex_model  # noqa: E402
+from dualgate.backends.codex_cli import CodexCliBackend, _initialize_app_server_probe, resolve_codex_model  # noqa: E402
 from dualgate.backends.http_api import HttpApiBackend, _NoRedirectHandler, _validate_endpoint  # noqa: E402
 from dualgate.cli import main as cli_main  # noqa: E402
 from dualgate.config import BudgetConfig, ProfileConfig, SecurityConfig  # noqa: E402
@@ -54,6 +55,19 @@ SAMPLE_PLAN = (
 
 
 class TestReviewerBackends(unittest.TestCase):
+    def test_product_version_in_cli_and_codex_handshake(self) -> None:
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(SystemExit) as exit_info:
+            cli_main(["--version"])
+        self.assertEqual(exit_info.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f"dualgate {__version__}")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("dualgate.backends.codex_cli.sp.Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout = io.BytesIO(b'{"id":1,"result":{}}\n')
+            proc.poll.return_value = 0
+            _initialize_app_server_probe("codex", Path(tmp), {})
+            hello = json.loads(proc.stdin.write.call_args.args[0])
+            self.assertEqual(hello["params"]["clientInfo"]["version"], __version__)
+
     def test_codex_cli_model_lock_and_isolated_invocation(self) -> None:
         prof = ProfileConfig("deep", "deep", "codex-cli", "o3", "xhigh", ("o4-mini",), True, BudgetConfig())
         with self.assertRaises(ReviewerUnavailableError):
