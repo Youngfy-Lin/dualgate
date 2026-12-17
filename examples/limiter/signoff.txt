@@ -1,0 +1,2 @@
+AC1: PASSED | test_burst_and_refill and test_capacity verified the balance limits.
+AC2: PASSED | test_invalid_input verified invalid settings and decreasing timestamps.

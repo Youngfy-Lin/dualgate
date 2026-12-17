@@ -1,0 +1,12 @@
+[
+  {
+    "id": "AC1",
+    "description": "Bound bursts, refill at the given rate and cap the stored balance.",
+    "verification": "Run the deterministic burst and refill tests."
+  },
+  {
+    "id": "AC2",
+    "description": "Reject invalid configuration and decreasing timestamps.",
+    "verification": "Run the invalid input tests."
+  }
+]

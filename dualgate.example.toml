@@ -1,0 +1,57 @@
+# Copy shared settings to dualgate.toml. Keep private rules in ignored .dualgate.local.toml.
+# Model names are examples. Check the models available to your reviewer account.
+active_profile = "standard"
+
+[security]
+extra_secret_patterns = []
+benign_build_targets = []
+block_public_urls = false
+strict_pdf_and_manuals_filter = false
+forbidden_write_prefixes = ["secrets/", "credentials/"]
+sensitive_outbound_prefixes = ["data/raw/", "internal/"]
+protected_level2_prefixes = ["src/", "tests/", ".agents/", ".claude/"]
+
+[profiles.fast]
+description = "Single-round fast review"
+backend = "codex-cli"
+model = "o4-mini"
+effort = "medium"
+strict_model_lock = false
+budget = { max_plan_reviews = 1, max_final_reviews = 1, max_total_reviews = 2, max_auto_reworks = 1, max_review_duration_s = 600, full_threshold_chars = 40000, max_packet_chars = 56000, sweet_spot_tokens = 11000, hard_max_shard_tokens = 14000, max_shards_per_round = 6 }
+
+[profiles.standard]
+description = "Balanced two-round review"
+backend = "codex-cli"
+model = "o3"
+effort = "high"
+strict_model_lock = true
+budget = { max_plan_reviews = 2, max_final_reviews = 2, max_total_reviews = 4, max_auto_reworks = 2, max_review_duration_s = 900, full_threshold_chars = 48000, max_packet_chars = 64000, sweet_spot_tokens = 14000, hard_max_shard_tokens = 18000, max_shards_per_round = 8 }
+
+[profiles.deep]
+description = "Maximum-rigor review"
+backend = "codex-cli"
+model = "o3"
+effort = "xhigh"
+strict_model_lock = true
+budget = { max_plan_reviews = 2, max_final_reviews = 2, max_total_reviews = 4, max_auto_reworks = 2, max_review_duration_s = 1800, full_threshold_chars = 44000, max_packet_chars = 64000, sweet_spot_tokens = 13000, hard_max_shard_tokens = 16500, max_shards_per_round = 10 }
+
+[profiles.claude-opus]
+description = "Cross-vendor Claude CLI review"
+backend = "claude-cli"
+model = "claude-opus-4-6"
+effort = "high"
+# Candidates are inactive while locked. A different model needs a new preview and grant.
+fallback_models = ["claude-sonnet-4-6"]
+strict_model_lock = true
+budget = { max_plan_reviews = 2, max_final_reviews = 2, max_total_reviews = 4, max_auto_reworks = 2, max_review_duration_s = 1200, full_threshold_chars = 52000, max_packet_chars = 72000, sweet_spot_tokens = 15000, hard_max_shard_tokens = 19000, max_shards_per_round = 8 }
+
+[profiles.http-ci]
+description = "OpenAI-compatible HTTP reviewer"
+backend = "openai-http"
+# Environment variable names only. The base variable holds a complete chat completions URL.
+api_base_env = "DUALGATE_API_BASE"
+api_key_env = "DUALGATE_API_KEY"
+model = "o3"
+effort = "high"
+strict_model_lock = true
+budget = { max_plan_reviews = 2, max_final_reviews = 2, max_total_reviews = 4, max_auto_reworks = 2, max_review_duration_s = 900, full_threshold_chars = 48000, max_packet_chars = 64000, sweet_spot_tokens = 14000, hard_max_shard_tokens = 18000, max_shards_per_round = 8 }
