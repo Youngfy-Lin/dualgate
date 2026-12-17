@@ -10,4 +10,6 @@ DualGate now prints a complete set of plan headings and prompts in English, Chin
 
 ## Looking ahead
 
-The 1.1.x series will prioritize reproducible installation and host compatibility reports. More host setup examples, localized guides and additional acceptance criteria examples are candidates for 1.2. Feedback on first-time setup will guide the order.
+The 1.1.x series will continue to focus on reliable installation, host compatibility, and stronger validation guarantees. For 1.2, we're considering more host setup examples, localized guides, and additional acceptance criteria examples.
+
+We're also exploring ways to support reproducible computational research, helping researchers trace reported results back to individual experiment runs and verify them offline. These capabilities are still exploratory, and feedback from real-world use will help shape future releases.
