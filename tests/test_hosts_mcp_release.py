@@ -18,7 +18,9 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from dualgate.hosts import HookCore, check_git_pre_commit, handle_antigravity_event, handle_claude_code_event  # noqa: E402
 from dualgate.hosts.antigravity import _extract_patch_targets  # noqa: E402
-from dualgate.hosts.core import _is_path_within_scope, _is_trusted_system_binary  # noqa: E402
+from dualgate.hosts.core import (  # noqa: E402
+    _is_path_within_scope, _is_primary_readonly_command, _parse_safe_read_command,
+)
 from dualgate.hosts.installer import install_host_integrations  # noqa: E402
 from dualgate.orchestrator import Orchestrator  # noqa: E402
 from dualgate.policy import atomic_write as real_atomic_write  # noqa: E402
@@ -50,6 +52,28 @@ def _load_audit_module():
 
 
 class TestHostsAndInstaller(unittest.TestCase):
+    def test_real_system_read_tools(self) -> None:
+        # POSIX runners may put third-party shims ahead of system tools.
+        # Use the OS search path here and keep the production trust checks intact.
+        system_env = {} if os.name == "nt" else {"PATH": os.defpath}
+        reader = "findstr" if os.name == "nt" else "grep"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, system_env):
+            ws = Path(tmp).resolve()
+            self.assertTrue(_is_primary_readonly_command("git -C . status", workspace_root=ws))
+            self.assertFalse(_is_primary_readonly_command("git diff --output=out", workspace_root=ws))
+            ok, _, targets = _parse_safe_read_command(f"{reader} needle pkg/mod.py", workspace_root=ws)
+            self.assertTrue(ok, f"Expected a trusted system {reader}")
+            self.assertEqual(targets, ["pkg/mod.py"])
+
+            # Simulate tools shadowed by executable files inside the workspace.
+            for exe in ("git", reader):
+                fake = ws / (exe + ".exe" if os.name == "nt" else exe)
+                fake.write_text("not a system tool", encoding="utf-8")
+                fake.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(ws)}):
+                self.assertFalse(_is_primary_readonly_command("git -C . status", workspace_root=ws))
+                self.assertFalse(_parse_safe_read_command(f"{reader} needle pkg/mod.py", workspace_root=ws)[0])
+
     def test_antigravity_and_claude_code_hooks_plus_git_gate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws, runs = Path(tmp) / "ws", Path(tmp) / "runs"
@@ -168,16 +192,14 @@ class TestHostsAndInstaller(unittest.TestCase):
                 cc_cmd = handle_claude_code_event(core, "PreToolUse", {"session_id": "conv-main", "tool_name": "Bash", "tool_input": {"command": cmd}})
                 self.assertEqual(cc_cmd["hookSpecificOutput"]["permissionDecision"], "deny", f"CC expected deny in PLANNING: {cmd}")
 
-            # Check executable provenance separately from argument handling.
-            self.assertTrue(_is_trusted_system_binary("git", ws), "PATH Git is outside the trusted system locations or writable")
-            # Safe read-only git inspection commands allowed in PLANNING
-            for ok_git in ("git -C . status", "git --no-pager diff", "git log -n 3"):
-                res = handle_antigravity_event(core, "PreToolUse", {"conversationId": "conv-main", "toolName": "run_command", "toolArgs": {"CommandLine": ok_git}})
-                self.assertEqual(res["decision"], "allow", f"Expected allow for: {ok_git!r}")
-
-            # Claude Code PreToolUse emits no affirmative permissionDecision="allow" on allowed or OTHER tools
-            cc_git_ok = handle_claude_code_event(core, "PreToolUse", {"session_id": "conv-main", "tool_name": "Bash", "tool_input": {"command": "git status"}})
-            self.assertEqual(cc_git_ok, {})
+            # Isolate command semantics from the runner's choice of Git.
+            with mock.patch("dualgate.hosts.core._is_trusted_system_binary", return_value=True):
+                for ok_git in ("git -C . status", "git --no-pager diff", "git log -n 3"):
+                    res = handle_antigravity_event(core, "PreToolUse", {"conversationId": "conv-main", "toolName": "run_command", "toolArgs": {"CommandLine": ok_git}})
+                    self.assertEqual(res["decision"], "allow", f"Expected allow for: {ok_git!r}")
+                # Claude Code leaves allowed tools to the host's normal permission checks.
+                cc_git_ok = handle_claude_code_event(core, "PreToolUse", {"session_id": "conv-main", "tool_name": "Bash", "tool_input": {"command": "git status"}})
+                self.assertEqual(cc_git_ok, {})
             cc_other = handle_claude_code_event(core, "PreToolUse", {"session_id": "conv-main", "tool_name": "WebSearch", "tool_input": {"query": "docs"}})
             self.assertEqual(cc_other, {})
 
@@ -327,13 +349,17 @@ class TestHostsAndInstaller(unittest.TestCase):
                     "deny",
                 )
 
-            trusted_bin = (
-                shutil.which("findstr") or shutil.which("where") or str(Path(os.environ.get("SYSTEMROOT", "")) / "System32" / "cmd.exe")
-                if os.name == "nt"
-                else (shutil.which("cat") or "/bin/sh")
-            )
-            with mock.patch("dualgate.hosts.core.shutil.which", return_value=trusted_bin):
-                self.assertTrue(_is_trusted_system_binary("cat", ws), "Worker fixture did not resolve to a trusted system binary")
+            # Check a real system reader against the active lease before testing
+            # command syntax independently of which implementation of cat is installed.
+            reader = "findstr" if os.name == "nt" else "grep"
+            with mock.patch.dict(os.environ, {} if os.name == "nt" else {"PATH": os.defpath}):
+                for target, expected in (("pkg/mod.py", "allow"), ("pkg-other/file.py", "deny")):
+                    read = handle_antigravity_event(core, "PreToolUse", {
+                        "conversationId": "w1-sess", "toolName": "run_command",
+                        "toolArgs": {"CommandLine": f"{reader} needle {target}"},
+                    })
+                    self.assertEqual(read["decision"], expected)
+            with mock.patch("dualgate.hosts.core._is_trusted_system_binary", return_value=True):
                 for bad_wcmd in (
                     'cat "$DG_TARGET"',
                     "grep -R x pkg",

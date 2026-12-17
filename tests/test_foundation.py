@@ -470,9 +470,13 @@ class TestAdversarialContainment(unittest.TestCase):
     def _nt_dacl(self, p: Path, verify: bool = False) -> str:
         h = int(policy_mod._k32.CreateFileW(str(p), 0x00020080, 0x7, None, 3, 0x80, None))
         try:
-            dacl = policy_mod._nt_handle_dacl_sddl(h)[1]
+            owner, dacl = policy_mod._nt_handle_dacl_sddl(h)
             if verify:
+                # Windows can render a built-in SID as an alias. Verify the binary SID
+                # first, then require exactly one protected full-access grant to it.
                 policy_mod._nt_verify_private_dacl(h)
+                self.assertTrue(owner.startswith("O:") and dacl == f"D:P(A;;FA;;;{owner[2:]})",
+                                "Expected one protected full-access grant to the verified owner")
             return dacl
         finally:
             policy_mod._nt_close(h)
@@ -827,7 +831,7 @@ class TestAdversarialContainment(unittest.TestCase):
                 atomic_write(perm_dir / "private_state.json", "{}\n", mode=0o600, trusted_root=perm_dir)
                 safe_append_line(perm_dir / "private_audit.jsonl", "{}\n", mode=0o600, trusted_root=perm_dir)
                 for priv_p in (perm_dir / "_runtime" / "orchestrator_control.token", perm_dir / "private_state.json", perm_dir / "private_audit.jsonl"):
-                    self.assertEqual(self._nt_dacl(priv_p, verify=True), f"D:P(A;;FA;;;{owner_sid})")
+                    self._nt_dacl(priv_p, verify=True)
                 bad_tok = perm_dir / "_runtime" / "orchestrator_control.token"
                 os.unlink(bad_tok)
                 self._nt_mk_perm(bad_tok, perm_dir, perm_sd, is_dir=False, data=("b" * 48 + "\n").encode("utf-8"))
