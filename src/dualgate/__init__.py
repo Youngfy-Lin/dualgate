@@ -7,7 +7,7 @@ from .config import (
 )
 from .policy import SecurityViolationError
 
-__version__ = "1.1.0"
+__version__ = "2.0.0b1"
 __all__ = [
     "__version__", "BudgetConfig", "DualGateConfig", "ProfileConfig", "SecurityConfig",
     "SecurityViolationError", "active_profile_config", "load_config", "recipient_id", "save_active_profile",

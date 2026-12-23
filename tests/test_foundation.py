@@ -406,8 +406,10 @@ class TestPolicySecurity(unittest.TestCase):
 
 
 class TestStateMachineAndSchema(unittest.TestCase):
-    def test_14_states_locks_contention_drift_and_sessions(self) -> None:
-        self.assertEqual(len(ALL_STATES), 14)
+    def test_states_locks_contention_drift_and_sessions(self) -> None:
+        self.assertEqual(len(ALL_STATES), 16)
+        for terminal in ("RETIRED", "SUPERSEDED"):
+            self.assertEqual(normalize_phase(terminal), terminal)
         self.assertEqual(normalize_phase("AWAIT_SIGNOFF"), "AWAIT_SIGNOFF")
         with self.assertRaises(ValueError):
             normalize_phase("UNSUPPORTED_OLD_PHASE")

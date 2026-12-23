@@ -14,7 +14,8 @@ from typing import Any, Callable, Iterable
 import uuid
 
 from .config import BudgetConfig, ProfileConfig, compute_effective_token_budget, estimate_packet_tokens
-from .i18n import AFFIRMATIVE_CLOSED_RE, SAFETY_P0_RE, UNRESOLVED_OR_NO_EVIDENCE_RE
+from .extensions import PriorWork
+from .i18n import AFFIRMATIVE_CLOSED_RE, NO_OPEN_BLOCKERS_RE, SAFETY_P0_RE, UNRESOLVED_OR_NO_EVIDENCE_RE
 from .policy import (
     SecurityViolationError,
     atomic_write_bytes,
@@ -32,6 +33,7 @@ from .policy import (
     scopes_overlap,
     sha256_text,
 )
+from .review_protocol import LEGACY_PROTOCOL, STRUCTURED_PROTOCOL, assess_p1_resolutions, validate_protocol
 from .state import (
     ensure_runs_root,
     file_lock,
@@ -102,6 +104,7 @@ def _budget_dict(cfg: BudgetConfig | dict[str, Any] | None) -> dict[str, Any]:
             "sweet_spot_tokens": int(cfg.sweet_spot_tokens),
             "hard_max_shard_tokens": int(cfg.hard_max_shard_tokens),
             "max_shards_per_round": int(cfg.max_shards_per_round),
+            **{name: getattr(cfg, name) for name in vars(cfg) if name.startswith("max_extra_")},
         }
     if isinstance(cfg, dict):
         d = _budget_dict(BudgetConfig())
@@ -139,7 +142,7 @@ def _is_lt_finished(lt: dict[str, Any], runs_dir: Path) -> bool:
         return False
     for tid in members:
         st_path = runs_dir / tid / "state.json"
-        if not st_path.is_file() or read_json(st_path).get("phase") != "DONE":
+        if not st_path.is_file() or read_json(st_path).get("phase") not in ("DONE", "RETIRED", "SUPERSEDED"):
             return False
     return True
 
@@ -152,7 +155,7 @@ def is_lt_globally_exhausted(lt: dict[str, Any]) -> bool:
         return True
     if int(lt.get("cumulative_rework_count", 0)) > int(lim["max_auto_reworks"]):
         return True
-    if float(lt.get("cumulative_review_duration", 0.0)) >= float(lim["max_review_duration_s"]) - 1.0:
+    if float(lim["max_review_duration_s"]) - float(lt.get("cumulative_review_duration", 0.0)) < 1.0:
         return True
     return False
 
@@ -180,6 +183,7 @@ def resolve_or_create_logical_task(
     explicit_logical_task_id: str = "",
     parent_task_id: str = "",
     now_epoch: float | None = None,
+    prior: PriorWork | None = None,
 ) -> dict[str, Any]:
     root = ensure_runs_root(runs_dir)
     _, lock_path = _logical_paths(root)
@@ -198,6 +202,26 @@ def resolve_or_create_logical_task(
                 raise ValueError(f"Unknown parent_task_id: {parent_task_id}")
             parent_lt = tmap[parent_task_id]
         chosen = (explicit_logical_task_id or "").strip() or parent_lt
+        if prior is not None:
+            require(not chosen and task_id not in tmap and prior.logical_id not in lts
+                    and re.fullmatch(r"prior-[A-Za-z0-9_-]{1,80}", prior.logical_id),
+                    "Prior work already bound or conflicting lineage")
+            chosen = prior.logical_id
+            counters = {"cumulative_plan_reviews", "cumulative_final_reviews", "cumulative_review_count",
+                        "cumulative_rework_count", "cumulative_review_duration"}
+            fields = {"max_plan_reviews", "max_final_reviews", "max_total_reviews",
+                      "max_review_duration_s", "max_auto_reworks"}
+            require(set(prior.usage) == counters and set(prior.limits) == fields
+                    and isinstance(prior.held, bool) and isinstance(prior.blockers, dict)
+                    and prior.provenance.get("source_sha256") and prior.provenance.get("approval_sha256"),
+                    "Incomplete prior work")
+            for key, number in {**prior.usage, **prior.limits}.items():
+                require((type(number) is int or ("duration" in key and type(number) is float))
+                        and math.isfinite(number) and number >= 0, "Invalid prior budget")
+            require(prior.usage["cumulative_plan_reviews"] + prior.usage["cumulative_final_reviews"]
+                    == prior.usage["cumulative_review_count"], "Inconsistent prior counters")
+            # Preserve old consumption. The embedding policy cannot increase local ceilings.
+            limits.update({k: min(limits[k], v) for k, v in prior.limits.items()})
         if explicit_logical_task_id and parent_lt and explicit_logical_task_id != parent_lt:
             raise ValueError("explicit_logical_task_id conflicts with parent_task_id")
 
@@ -275,6 +299,10 @@ def resolve_or_create_logical_task(
                 "deferred_suggestions": [],
                 "dispute_decisions": [],
             }
+            if prior is not None:
+                lt.update(prior.usage, open_blocking_issues=prior.blockers, forced_exhausted=prior.held,
+                          continuation=dict(provenance=prior.provenance, original_limits=prior.limits,
+                                            initial_usage=prior.usage, initial_blockers=prior.blockers))
             lts[target_id] = lt
 
         tmap[task_id] = target_id
@@ -331,9 +359,9 @@ def check_review_slot(
     stage_key = "cumulative_plan_reviews" if stage == "plan" else "cumulative_final_reviews"
     stage_max = int(lim["max_plan_reviews"] if stage == "plan" else lim["max_final_reviews"])
     if int(lt.get(stage_key, 0)) >= stage_max:
-        raise BudgetExhaustedError(f"Stage '{stage}' review budget exhausted ({lt[stage_key]}/{stage_max})")
+        raise BudgetExhaustedError(f"Stage '{stage}' review budget exhausted ({lt.get(stage_key, 0)}/{stage_max})")
     if int(lt.get("cumulative_review_count", 0)) >= int(lim["max_total_reviews"]):
-        raise BudgetExhaustedError(f"Total review budget exhausted ({lt['cumulative_review_count']}/{lim['max_total_reviews']})")
+        raise BudgetExhaustedError(f"Total review budget exhausted ({lt.get('cumulative_review_count', 0)}/{lim['max_total_reviews']})")
     if int(lt.get("cumulative_rework_count", 0)) > int(lim["max_auto_reworks"]):
         raise BudgetExhaustedError(f"Auto-rework budget exceeded ({lt['cumulative_rework_count']}/{lim['max_auto_reworks']})")
 
@@ -341,6 +369,29 @@ def check_review_slot(
     if remaining < 1.0:
         raise BudgetExhaustedError(f"Remaining review duration below 1s ({remaining:.2f}s)")
     return remaining
+
+
+def review_budget_status(lt: dict[str, Any], stage: str) -> dict[str, Any]:
+    """Describe quota without reserving a slot or checking a particular packet for duplication."""
+    limits = _budget_dict(lt.get("limits"))
+    result: dict[str, Any] = {"stage": stage, "block_reason": ""}
+    for key, counter, limit in (
+        ("plan", "cumulative_plan_reviews", "max_plan_reviews"),
+        ("final", "cumulative_final_reviews", "max_final_reviews"),
+        ("total", "cumulative_review_count", "max_total_reviews"),
+        ("rework", "cumulative_rework_count", "max_auto_reworks"),
+    ):
+        used, cap = int(lt.get(counter, 0)), int(limits[limit])
+        result[key] = {"used": used, "limit": cap, "at_limit": used >= cap}
+    result["duration_s"] = {"used": float(lt.get("cumulative_review_duration", 0)),
+                            "limit": float(limits["max_review_duration_s"])}
+    # A rework count equal to the limit still allows review of that last revision.
+    if stage in ("plan", "final"):
+        try:
+            check_review_slot(lt, str(lt.get("logical_task_id") or ""), stage=stage)
+        except BudgetExhaustedError as exc:
+            result["block_reason"] = str(exc)
+    return result
 
 
 def reserve_review_slot(
@@ -398,6 +449,7 @@ def settle_review_slot(
     open_blockers: dict[str, Any] | None = None,
     deferred_items: list[dict[str, Any]] | None = None,
     release_unconsumed: bool = False,
+    record_sha256: str = "",
 ) -> dict[str, Any]:
     root = ensure_runs_root(runs_dir)
     _, lock_path = _logical_paths(root)
@@ -439,6 +491,7 @@ def settle_review_slot(
                     "verdict": verdict,
                     "packet_sha256": eff_pkt_sha,
                     "evidence_fp": eff_ev_fp,
+                    **({"record_sha256": record_sha256} if record_sha256 else {}),
                 })
                 if verdict == "REVISE":
                     lt["cumulative_rework_count"] = int(lt.get("cumulative_rework_count", 0)) + 1
@@ -506,9 +559,7 @@ def verify_blocker_closure_evidence(
 ) -> tuple[bool, str]:
     """Require formal rebut arbitration or explicit independent reviewer verification before closing a prior P1."""
     iid = str(issue.get("id") or "").strip()
-    for rec in reversed(dispute_decisions or []):
-        if str(rec.get("issue_id") or "") == iid and rec.get("decision") == "rebut" and str(rec.get("evidence") or "").strip():
-            return True, "formal_rebut_arbitration"
+    # Historical discussion notes do not carry authorization across versions or attempts.
 
     if not version_changed or not iid:
         return False, f"deliverable/plan version unchanged since {iid} was opened"
@@ -529,6 +580,26 @@ def verify_blocker_closure_evidence(
                 return True
         return False
 
+    def _clauses(block: str) -> Iterable[str]:
+        for sentence in re.split(r"[\n.;。；]+", block):
+            # Separate named outcomes, but preserve a shared list like
+            # "Verified resolved: P1-1, P1-2" and unknown follow-up references.
+            parts = re.split(r"([,，、]\s*(?:(?:but|and)\s+|但(?:是)?\s*|而\s*)?)", sentence, flags=re.I)
+            start = 0
+            for index in range(2, len(parts), 2):
+                part = parts[index]
+                named = id_pat.match(part) or (
+                    any(p.match(part) for p in other_known_pats) if has_known_set else _CANONICAL_ISSUE_ID_RE.match(part)
+                )
+                prior = parts[index - 2]
+                prior_id = id_pat.search(prior) or _CANONICAL_ISSUE_ID_RE.search(prior)
+                has_outcome = UNRESOLVED_OR_NO_EVIDENCE_RE.search(part) or AFFIRMATIVE_CLOSED_RE.search(part)
+                previous_closed = prior_id and AFFIRMATIVE_CLOSED_RE.search(prior, prior_id.end())
+                if NO_OPEN_BLOCKERS_RE.fullmatch(part.strip()) or (named and (has_outcome or previous_closed)):
+                    yield "".join(parts[start:index - 1]).strip()
+                    start = index
+            yield "".join(parts[start:]).strip()
+
     resp_clean = (response_md or "").strip()
     if resp_clean and id_pat.search(resp_clean):
         for line in resp_clean.splitlines():
@@ -541,9 +612,10 @@ def verify_blocker_closure_evidence(
     blocks = [b.strip() for b in notes_clean.split("|") if b.strip()]
     has_affirmative = False
     for block in blocks:
-        clauses = [c.strip() for c in re.split(r"[\n.;\u3002\uff1b]+", block) if c.strip()]
         active_for_iid = False
-        for clause in clauses:
+        for clause in _clauses(block):
+            if not clause or NO_OPEN_BLOCKERS_RE.fullmatch(clause):
+                continue
             if id_pat.search(clause):
                 if UNRESOLVED_OR_NO_EVIDENCE_RE.search(clause):
                     return False, f"reviewer notes still indicate {iid} unresolved"
@@ -570,7 +642,11 @@ def classify_and_normalize_verdict(
     dispute_decisions: list[dict[str, Any]] | None = None,
     confirmed_p0_valid: set[str] | None = None,
     version_changed: bool = True,
+    protocol_version: str = LEGACY_PROTOCOL,
+    version_sha256: str = "",
+    p1_sources: list[tuple[str, list[dict[str, str]]]] | None = None,
 ) -> dict[str, Any]:
+    validate_protocol(protocol_version)
     out = dict(verdict_obj)
     out.setdefault("reviewed_files", [])
     blockers: list[dict[str, Any]] = []
@@ -601,6 +677,21 @@ def classify_and_normalize_verdict(
 
     raw_verdict = str(verdict_obj.get("verdict") or "BLOCKED")
     raw_missing = list(verdict_obj.get("missing_evidence") or [])
+    structured = protocol_version == STRUCTURED_PROTOCOL
+    verified_p1: set[str] = set()
+    if structured:
+        sources = p1_sources if p1_sources is not None else [("S1", verdict_obj.get("p1_resolutions"))]
+        verified_p1, conflicts = assess_p1_resolutions(
+            sources, prior=prior_list, stage=stage, version_sha256=version_sha256,
+            version_changed=version_changed, reported_ids=seen_ids,
+        )
+        raw_missing.extend(conflicts)
+        out["protocol_version"] = protocol_version
+        out["p1_validation_errors"] = conflicts
+        out["p1_resolutions"] = [row for _, rows in sources for row in rows]
+        out["p1_resolution_shards"] = [sid for sid, rows in sources for _ in rows]
+    else:
+        require(p1_sources is None and "p1_resolutions" not in verdict_obj, "Unexpected structured P1 evidence")
     has_missing = bool(raw_missing)
     carried_open_ids: list[str] = []
     if prior_list:
@@ -637,7 +728,9 @@ def classify_and_normalize_verdict(
                 continue
             was_downgraded = pid in cur_deferred_ids
             closed_ok = False
-            if not was_downgraded:
+            if structured:
+                closed_ok = pid in verified_p1 and not was_downgraded and not has_missing
+            elif not was_downgraded:
                 closed_ok, _ = verify_blocker_closure_evidence(
                     p_item,
                     current_bundle=current_bundle,
@@ -736,12 +829,15 @@ def record_arbitration(
     return record
 
 
-def collect_outbound_files(ws_root: Path, scope: Iterable[str], security_cfg: Any = None) -> list[str]:
+def collect_outbound_files(ws_root: Path, scope: Iterable[str], security_cfg: Any = None,
+                           *, path_check: Callable[[str], None] | None = None) -> list[str]:
     """Check every path before reading file contents, including absent and nested files."""
     files: dict[str, None] = {}
 
     def visit(path: Path, rel: str) -> None:
         require_outbound_path(rel, security_cfg)
+        if path_check:
+            path_check(rel)
         if is_symlink_or_reparse(path):
             raise SecurityViolationError("Refusing symlink or reparse point inside review scope")
         if path.is_dir():
@@ -752,6 +848,8 @@ def collect_outbound_files(ws_root: Path, scope: Iterable[str], security_cfg: An
 
     for entry in scope:
         require_outbound_path(entry, security_cfg)
+        if path_check:
+            path_check(entry)
         path, rel = canonicalize_physical_scope_path(ws_root, entry, security_cfg=security_cfg)
         visit(path, rel)
     return list(files)
@@ -1112,10 +1210,15 @@ def split_oversized_item_lossless(
     *,
     max_tokens: int,
     max_chars: int,
+    json_payload: bool = False,
 ) -> list[tuple[str, str]]:
     """Losslessly split an oversized file or diff on clean code/heading/hunk line boundaries."""
+    def wire(s: str) -> str:
+        # Measure escaped quotes, backslashes, tabs and line endings. Keep verbatim content in the parts.
+        return json.dumps(s, ensure_ascii=False)[1:-1] if json_payload else s
     whole = f"### {header_tag}: {rel}\n{body_text}" if body_text else f"### {header_tag}: {rel}"
-    if estimate_packet_tokens(whole) <= max_tokens and len(whole) <= max_chars:
+    encoded = wire(whole)
+    if estimate_packet_tokens(encoded) <= max_tokens and len(encoded) <= max_chars:
         return [(rel, whole)]
 
     lines = _split_lf_keepends(body_text)
@@ -1125,8 +1228,9 @@ def split_oversized_item_lossless(
     parts: list[tuple[int, int, str]] = []
     idx, total = 0, len(lines)
     worst_hdr = f"### {header_tag}_PART {total}/{total}: {rel} [lines {total}-{total} of {total}]\n"
-    hdr_reserve_tok = estimate_packet_tokens(worst_hdr) + 2
-    hdr_reserve_chr = len(worst_hdr) + 4
+    encoded_hdr = wire(worst_hdr)
+    hdr_reserve_tok = estimate_packet_tokens(encoded_hdr) + 2
+    hdr_reserve_chr = len(encoded_hdr) + 4
     if hdr_reserve_tok >= max_tokens or hdr_reserve_chr >= max_chars:
         raise PacketBudgetExceededError(
             f"Generated part header for {rel} exceeds lossless shard budget (tok={hdr_reserve_tok}/{max_tokens}, chars={hdr_reserve_chr}/{max_chars})"
@@ -1141,8 +1245,9 @@ def split_oversized_item_lossless(
         last_boundary = -1
         while end < total:
             ln = lines[end]
-            ltok = estimate_packet_tokens(ln)
-            lchr = len(ln)
+            encoded_line = wire(ln)
+            ltok = estimate_packet_tokens(encoded_line)
+            lchr = len(encoded_line)
             if ltok > lim_tok or lchr > lim_chr:
                 raise PacketBudgetExceededError(
                     f"Indivisible line {end + 1} in {rel} exceeds lossless shard budget (tok={ltok}/{lim_tok}, chars={lchr}/{lim_chr})"
@@ -1165,7 +1270,8 @@ def split_oversized_item_lossless(
     out: list[tuple[str, str]] = []
     for p_idx, (s_ln, e_ln, chunk) in enumerate(parts, start=1):
         formatted = f"### {header_tag}_PART {p_idx}/{count}: {rel} [lines {s_ln}-{e_ln} of {total}]\n{chunk}"
-        if estimate_packet_tokens(formatted) > max_tokens or len(formatted) > max_chars:
+        encoded = wire(formatted)
+        if estimate_packet_tokens(encoded) > max_tokens or len(encoded) > max_chars:
             raise PacketBudgetExceededError(
                 f"Split part {p_idx}/{count} of {rel} exceeds lossless shard budget"
             )
@@ -1289,7 +1395,7 @@ def build_final_deliverable_plan(
     full_pkt = build_packet_fn(rel_files, full_bundle, None, None)
     full_chars = len(full_pkt)
     full_toks = estimate_packet_tokens(full_pkt)
-    if full_toks <= eff["sweet_spot_tokens"] and full_chars <= eff["full_threshold_chars"]:
+    if full_toks <= eff["sweet_spot_tokens"] and full_chars <= min(eff["full_threshold_chars"], eff["max_packet_chars"]):
         safe_outbound_text(full_pkt, label="final_review_packet", max_chars=eff["max_packet_chars"], security_cfg=security_cfg)
         return {
             "bundle_mode": "full",
@@ -1378,7 +1484,7 @@ def build_final_deliverable_plan(
             expanded_segs.extend(
                 split_oversized_item_lossless(
                     rec["rel"], rec["status"], rec["body"],
-                    max_tokens=seg_tok_cap, max_chars=avail_chars,
+                    max_tokens=seg_tok_cap, max_chars=avail_chars, json_payload=True,
                 )
             )
         else:
@@ -1388,8 +1494,9 @@ def build_final_deliverable_plan(
     cur_bin: list[tuple[str, str]] = []
     cur_tok, cur_chr = 0, 0
     for rel, seg_text in expanded_segs:
-        st = estimate_packet_tokens(seg_text)
-        sc = len(seg_text) + 4
+        encoded = json.dumps(seg_text, ensure_ascii=False)[1:-1]
+        st = estimate_packet_tokens(encoded)
+        sc = len(encoded) + 4
         if cur_bin and (cur_tok + st > avail_sweet_tok or cur_chr + sc > avail_chars):
             bins.append(cur_bin)
             cur_bin, cur_tok, cur_chr = [], 0, 0
@@ -1477,6 +1584,8 @@ def aggregate_shard_verdicts(
     confirmed_p0_valid: set[str] | None = None,
     version_changed: bool = True,
     expected_shards: list[dict[str, Any]] | None = None,
+    protocol_version: str = LEGACY_PROTOCOL,
+    version_sha256: str = "",
 ) -> dict[str, Any]:
     """Deterministically merge 1..k stateless shard verdicts and enforce 100% shard + reviewed_files coverage."""
     if not shard_results:
@@ -1664,7 +1773,7 @@ def aggregate_shard_verdicts(
                         "note": tagged_note,
                     }
 
-        if stage == "final":
+        if stage == "final" or protocol_version == STRUCTURED_PROTOCOL:
             expected_files = [normalize_rel_path(f) for f in (smeta.get("files") or []) if str(f).strip()]
             checked_in_shard = set()
             for rf in rv.get("reviewed_files") or []:
@@ -1682,7 +1791,7 @@ def aggregate_shard_verdicts(
                     "id": cov_id,
                     "priority": "P1",
                     "severity": "high",
-                    "requirement_ref": "Protocol-2.2-Coverage",
+                    "requirement_ref": f"Protocol-{protocol_version}-Coverage",
                     "evidence": f"Reviewer omitted mandatory reviewed_files check-off for: {', '.join(missing_cov)}",
                     "impact": "Unchecked files inside the review packet risk middle-of-context blind spots.",
                     "suggestion": "Inspect every file listed in MANDATORY_CLOSING_CHECKLIST and record a specific note in reviewed_files.",
@@ -1714,6 +1823,11 @@ def aggregate_shard_verdicts(
         "confirmed_p0": list(all_p0_conf.values()) if agg_verdict == "PASS" else [],
         "reviewed_files": list(all_reviewed.values()),
     }
+    p1_sources = None
+    if protocol_version == STRUCTURED_PROTOCOL:
+        p1_sources = [(meta["shard_id"], result.get("p1_resolutions")) for meta, result in shard_results]
+    else:
+        require(all("p1_resolutions" not in rv for _, rv in shard_results), "Unexpected structured P1 evidence")
     norm = classify_and_normalize_verdict(
         merged,
         stage=stage,
@@ -1724,6 +1838,9 @@ def aggregate_shard_verdicts(
         dispute_decisions=dispute_decisions,
         confirmed_p0_valid=confirmed_p0_valid,
         version_changed=version_changed,
+        protocol_version=protocol_version,
+        version_sha256=version_sha256,
+        p1_sources=p1_sources,
     )
     norm["shard_count"] = len(shard_results)
     return norm

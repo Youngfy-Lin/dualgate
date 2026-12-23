@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,26 @@ def _sanitize_cmd_and_output(text: str, ws_real: Path) -> str:
         if raw and len(raw) > 3:
             out = re.sub(re.escape(raw), repl, out, flags=re.IGNORECASE)
     return out
+
+
+def domain_review_evidence(validation, definitions, root):
+    """Project trusted validator commands to fingerprints before any packet is built."""
+    expected = {s["name"]: _sanitize_cmd_and_output(s["cmd"].strip(), root) for s in definitions}
+    checks = []
+    seen = set()
+    for item in validation["checks"]:
+        row = dict(item)
+        name = row["name"]
+        if name in expected:
+            if (name in seen or row.get("is_mandatory") is not True or row.get("cmd") != expected[name]
+                    or "command" in row):
+                raise SecurityViolationError("Domain validator evidence changed. Revalidate before review.")
+            seen.add(name)
+            row["cmd"] = "domain-validator sha256=" + sha256(row["cmd"].encode("utf-8")).hexdigest()
+        checks.append(row)
+    if seen != set(expected):
+        raise SecurityViolationError("Missing mandatory domain validator evidence")
+    return dict(validation, checks=checks)
 
 
 def _tokenize_direct_command(cmd: str) -> list[str] | None:

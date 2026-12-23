@@ -100,8 +100,13 @@ _ZH_CONTRADICT = "待补充|未验证|未测试|未执行|失败|报错|跳过|�
 _JA_CONTRADICT = "未検証|未テスト|未実行|失敗|スキップ|保留|エラー"
 _ZH_PLACEHOLDER = "待定|待补充|无|暂无|跳过|失败|通过"
 _JA_PLACEHOLDER = "未定|保留|なし|スキップ"
-_ZH_UNRESOLVED = "未修复|未解决|尚未|暂未|待修复|待验证|没有证据|无证据|未处理"
-_JA_UNRESOLVED = "未修正|未解決|未対応|証拠なし|未検証"
+_ZH_UNRESOLVED = (
+    "未修复|未解决|未闭环|未关闭|未验证|尚未|暂未|待修复|待验证|未处理|"
+    "并非|并未|不是已|未能|不能确认|无法确认|没有(?:解决|闭环|修复)|仍然?存在|"
+    r"(?:是否|若|假设)(?:已经?)?(?:解决|闭环|修复)|已(?:解决|闭环|修复)\s*(?:吗|[?？])|"
+    "(?:没有|无|缺少|缺乏)(?:足够|充分)?的?(?:关闭|验证|解决)?证据|证据不(?:足|充分)|仍有问题"
+)
+_JA_UNRESOLVED = "未修正|未解決|未対応|証拠なし|未検証|済みではない"
 
 QUOTED_MULTILINGUAL_RE = re.compile(
     r"\"[^\"\n]{1,300}\"|`[^`\n]{1,300}`|(?<![A-Za-z0-9_])'[^'\n]{1,300}'(?![A-Za-z0-9_])|"
@@ -190,18 +195,28 @@ CONTRADICTORY_PASSED_RE = re.compile(
     + _ZH_CONTRADICT + "|" + _JA_CONTRADICT + ")"
 )
 
-_ZH_AFFIRMATIVE = "已修复|已解决|已验证|已关闭|已确认"
+_ZH_AFFIRMATIVE = "已修复|已解决|已验证|已关闭|已确认|已闭环"
 _JA_AFFIRMATIVE = "修正済み|解決済み|検証済み|対応済み"
 
 UNRESOLVED_OR_NO_EVIDENCE_RE = re.compile(
-    r"(?i)(?:\b(?:unresolved|unfixed|still\s+open|not\s+(?:fixed|resolved|addressed|verified)|"
-    r"no\s+evidence|missing\s+evidence|deferred|todo|pending)\b|"
+    r"(?i)(?:\b(?:unresolved|unfixed|still\s+open|not\s+(?:yet\s+)?(?:fixed|resolved|addressed|verified|closed)|"
+    r"(?:no|missing|insufficient)\s+evidence|deferred|todo|pending)\b|"
     + _ZH_UNRESOLVED + "|" + _JA_UNRESOLVED + ")"
 )
 
 AFFIRMATIVE_CLOSED_RE = re.compile(
     r"(?i)(?:\b(?:resolved|fixed|verified|closed|addressed|corrected|remediated|confirmed|removed)\b|"
     + _ZH_AFFIRMATIVE + "|" + _JA_AFFIRMATIVE + ")"
+)
+
+# A full, standalone aggregate statement is neutral. Never treat it as evidence
+# for any individual issue, or strip negations from a longer sentence.
+NO_OPEN_BLOCKERS_RE = re.compile(
+    r"(?:AC\d+(?:\s*[-–—至]\s*(?:AC)?\d+)?\s*)?(?:在[\u4e00-\u9fff]{1,8}层面)?"
+    r"无未解决的\s*P0\s*/\s*P1(?:问题)?|"
+    r"no\s+unresolved\s+P0\s*/\s*P1(?:\s+(?:issues|blockers))?|"
+    r"未解決の\s*P0\s*/\s*P1\s*なし",
+    re.IGNORECASE,
 )
 
 

@@ -8,7 +8,7 @@ To practice with a draft first, see [From a draft to a local preview](plans.md).
 
 ## Prepare the task
 
-Use a new temporary project so that its task state stays outside the checkout. The sample inputs live in [examples/limiter](../examples/limiter/).
+Use a new temporary project so that its task state stays outside the checkout. The sample inputs live in [examples/limiter](../examples/limiter/README.md).
 
 ```powershell
 $sample = (Resolve-Path ./examples/limiter).Path

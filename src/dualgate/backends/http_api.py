@@ -201,7 +201,7 @@ class HttpApiBackend(ReviewerBackend):
         try:
             body = json.loads(raw)
             content = body["choices"][0]["message"]["content"]
-            return parse_review_verdict(content, security_cfg=security_cfg)
+            return parse_review_verdict(content, security_cfg=security_cfg, protocol_version=profile.review_protocol)
         except Exception as exc:
             safe_msg = sanitize_diagnostic_tail(str(exc), max_chars=300, security_cfg=security_cfg)
             raise ReviewerExecutionError(f"HTTP reviewer returned invalid verdict payload: {safe_msg}") from None

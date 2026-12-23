@@ -20,6 +20,8 @@ strict_model_lock = false
 budget = { max_plan_reviews = 1, max_final_reviews = 1, max_total_reviews = 2, max_auto_reworks = 1, max_review_duration_s = 600, full_threshold_chars = 40000, max_packet_chars = 56000, sweet_spot_tokens = 11000, hard_max_shard_tokens = 14000, max_shards_per_round = 6 }
 
 [profiles.standard]
+# New tasks can opt into structured P1 records with review_protocol = "2.3".
+review_protocol = "2.2"
 description = "Balanced two-round review"
 backend = "codex-cli"
 model = "o3"

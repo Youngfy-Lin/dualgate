@@ -14,6 +14,7 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
 from .policy import SecurityViolationError, atomic_write, safe_read_anchored
+from .review_protocol import LEGACY_PROTOCOL, validate_protocol
 
 CONFIG_FILENAME = "dualgate.toml"
 LOCAL_CONFIG_FILENAME = ".dualgate.local.toml"
@@ -31,6 +32,11 @@ class BudgetConfig:
     sweet_spot_tokens: int = 14000
     hard_max_shard_tokens: int = 18000
     max_shards_per_round: int = 8
+    max_extra_plan_reviews: int = 1
+    max_extra_final_reviews: int = 1
+    max_extra_total_reviews: int = 2
+    max_extra_reworks: int = 1
+    max_extra_duration_s: int = 300
 
 
 @dataclass(frozen=True)
@@ -46,6 +52,7 @@ class ProfileConfig:
     api_base_env: str = "DUALGATE_API_BASE"
     api_key_env: str = "DUALGATE_API_KEY"
     extra_args: tuple[str, ...] = ()
+    review_protocol: str = LEGACY_PROTOCOL
 
 
 @dataclass(frozen=True)
@@ -281,6 +288,8 @@ def _apply_doc(cfg: DualGateConfig, doc: dict[str, Any]) -> DualGateConfig:
         kw: dict[str, Any] = {k: str(pval[k]) for k in ("description", "backend", "model", "effort", "api_base_env", "api_key_env") if k in pval}
         kw.update({k: tuple(str(x) for x in pval[k]) for k in ("fallback_models", "extra_args") if k in pval})
         if "strict_model_lock" in pval: kw["strict_model_lock"] = bool(pval["strict_model_lock"])
+        if "review_protocol" in pval:
+            kw["review_protocol"] = validate_protocol(pval["review_protocol"])
         if isinstance(rb := pval.get("budget"), dict):
             kw["budget"] = replace(base.budget, **{k: (float(rb[k]) if k == "max_review_duration_s" else int(rb[k])) for k in BudgetConfig.__dataclass_fields__ if k in rb})
         profs[pname] = replace(base, **kw)

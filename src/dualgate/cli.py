@@ -14,6 +14,8 @@ from .config import active_profile_config, load_config, recipient_id, save_activ
 from .i18n import ensure_utf8_stdio
 from .orchestrator import Orchestrator, resolve_runs_dir
 from .plan_template import PLAN_LANGUAGES, scaffold_plan
+from .recovery import LIMITS, recover, terminal_confirmation
+from .trials import TrialStore
 from .policy import SecurityViolationError
 from .reviewer import ReviewNotSentError, ReviewerExecutionError, ReviewerUnavailableError, SandboxEnvironmentError
 from .router import route_prompt
@@ -21,6 +23,8 @@ from .state import list_tasks, load_sessions
 
 SUBAGENT_ENV_MARKERS = ("DUALGATE_SUBAGENT", "DUALGATE_WORKER_ID")
 CONTROL_CMDS = frozenset({
+    "trial",
+    "request-extension", "grant-extension", "adjudicate", "re-evaluate", "supersede", "retire",
     "begin", "write-plan", "set-ac", "plan-review", "final-review", "authorize",
     "validate", "profile use", "init", "write-response", "resume", "health --probe",
     "schedule-init", "register-worker", "verify-node", "rework-node", "accept", "arbitrate", "pause", "reconcile",
@@ -197,6 +201,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--reason", default="")
 
     sub.add_parser("logical-status")
+    trial = sub.add_parser("trial")
+    trial.add_argument("--area", required=True)
+    trial.add_argument("operation", choices=("create", "record", "compare", "inspect", "propose"))
+    trial.add_argument("identifier", help="Task ID for creation or trial ID for an existing trial")
+    trial.add_argument("--purpose", default="")
+    trial.add_argument("--name", default="")
+    sub.add_parser("explain").add_argument("task_id")
+    for command in ("request-extension", "grant-extension", "adjudicate", "re-evaluate", "supersede", "retire"):
+        action = sub.add_parser(command)
+        action.add_argument("task_id")
+        action.add_argument("--reason", required=True)
+        if command == "request-extension":
+            action.add_argument("--kind", choices=LIMITS, required=True)
+            action.add_argument("--amount", type=int, default=1)
+        if command == "grant-extension":
+            action.add_argument("--request-id", required=True)
+        if command in ("adjudicate", "re-evaluate"):
+            action.add_argument("--stage", choices=("plan", "final"), required=True)
+        if command == "adjudicate":
+            action.add_argument("--issue-id", required=True)
+            action.add_argument("--evidence", required=True)
+        if command == "supersede":
+            action.add_argument("--successor", required=True)
 
     p_hk = sub.add_parser("hook", help="Lifecycle hook dispatcher for Antigravity, Claude Code, and Git pre-commit")
     p_hk.add_argument("--host", choices=["antigravity", "claude-code", "git-pre-commit"], required=True)
@@ -266,6 +293,38 @@ def main(argv: list[str] | None = None) -> int:
 
         orch = Orchestrator(workspace_root=ws_root, runs_dir=args.runs_dir, profile_name=args.profile)
         _check_caller_privilege(orch.runs_dir, args.cmd, getattr(args, "conversation_id", ""))
+
+        if args.cmd == "trial":
+            store = TrialStore(orch, args.area)
+            if args.operation == "create":
+                result = store.create(args.identifier, args.purpose, confirm=terminal_confirmation)
+            elif args.operation == "record":
+                result = store.record(args.identifier, args.name, sys.stdin.read(1048577))
+            elif args.operation == "compare":
+                values = json.loads(sys.stdin.read(1048577))
+                if not isinstance(values, dict) or set(values) != {"observed", "expected"}:
+                    raise ValueError("A comparison requires observed and expected values")
+                result = store.compare(args.identifier, args.name, values["observed"], values["expected"])
+            elif args.operation == "propose":
+                result = store.propose(args.identifier, args.name, confirm=terminal_confirmation)
+            else:
+                result = store.inspect(args.identifier)
+            _print_json(result)
+            return 0
+        if args.cmd == "explain":
+            status = orch.get_status(args.task_id)
+            logical = orch.logical_status()["logical_tasks"].get(status["logical_task_id"], {})
+            events = logical.get("recovery_events", [])
+            pending = [e["id"] for e in events if e["action"] == "request-extension"
+                       and not any(g.get("request_id") == e["id"] for g in events)]
+            _print_json({k: status[k] for k in ("phase", "logical_task_id", "review_budget", "block_reason", "next_action")}
+                        | {"pending_extension_requests": pending, "decision_count": len(events)})
+            return 0
+        if args.cmd in ("request-extension", "grant-extension", "adjudicate", "re-evaluate", "supersede", "retire"):
+            options = {k: v for k, v in vars(args).items() if k in
+                       ("reason", "stage", "issue_id", "evidence", "kind", "amount", "request_id", "successor")}
+            _print_json(recover(orch.runs_dir, args.task_id, args.cmd, confirm=terminal_confirmation, **options))
+            return 0
 
         if args.cmd == "health":
             if args.probe:
