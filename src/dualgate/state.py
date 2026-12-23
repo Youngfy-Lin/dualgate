@@ -81,8 +81,14 @@ def file_lock(lock_path: Path | str, timeout_s: float = 5.0, *, trusted_root: Pa
     if _use_posix(_posix_ops):
         with _posix_pinned_parent(lock_path, trusted_root=trusted_root, create_dirs=True, _hook=_hook, _posix_ops=_posix_ops) as (pfd, leaf, ops):
             _emit_hook(_hook, "before_lock_open", leaf=leaf, parent_fd=pfd)
+            flags = ops.O_RDWR | ops.O_NOFOLLOW
             try:
-                fd = ops.open(leaf, ops.O_CREAT | ops.O_RDWR | ops.O_NOFOLLOW, 0o600, dir_fd=pfd)
+                try:
+                    fd = ops.open(leaf, flags | ops.O_CREAT, 0o600, dir_fd=pfd)
+                except FileNotFoundError:
+                    # Concurrent first opens on macOS can report ENOENT. Only join
+                    # an existing lock under the same pinned parent on retry.
+                    fd = ops.open(leaf, flags, dir_fd=pfd)
             except OSError as exc:
                 raise SecurityViolationError(f"Unsafe POSIX lock {leaf!r}: {exc}") from exc
             locked = False

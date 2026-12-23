@@ -406,6 +406,38 @@ class TestPolicySecurity(unittest.TestCase):
 
 
 class TestStateMachineAndSchema(unittest.TestCase):
+    def test_posix_lock_contended_creation_reopens_only_an_existing_file(self) -> None:
+        for peer in ("file", "missing", "symlink"):
+            with self.subTest(peer=peer):
+                ops = _FakePosixOps()
+                ops.mkdir_p("/ws")
+                opened = []
+                real_open = ops.open
+
+                def race(path, flags, mode=0o777, *, dir_fd=None):
+                    if path == "token.lock":
+                        opened.append((flags, dir_fd))
+                        if len(opened) == 1:
+                            if peer == "file":
+                                ops.close(real_open(path, flags, mode, dir_fd=dir_fd))
+                            elif peer == "symlink":
+                                ops.ln("/ws/token.lock", "/ws")
+                            raise FileNotFoundError(errno.ENOENT, "Concurrent creation", path)
+                    return real_open(path, flags, mode, dir_fd=dir_fd)
+
+                with mock.patch.object(ops, "open", side_effect=race):
+                    lock = file_lock("/ws/token.lock", trusted_root="/ws", _posix_ops=ops)
+                    if peer == "file":
+                        with lock:
+                            self.assertIsNotNone(ops.root.children["ws"].children["token.lock"].locked_by)
+                    else:
+                        with self.assertRaises(SecurityViolationError), lock:
+                            self.fail("Acquired an invalid lock")
+                self.assertEqual(len(opened), 2)
+                self.assertIsNotNone(opened[0][1])
+                self.assertEqual(opened[1], (ops.O_RDWR | ops.O_NOFOLLOW, opened[0][1]))
+                self.assertFalse(ops._fds)
+
     def test_states_locks_contention_drift_and_sessions(self) -> None:
         self.assertEqual(len(ALL_STATES), 16)
         for terminal in ("RETIRED", "SUPERSEDED"):

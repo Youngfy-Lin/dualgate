@@ -11,6 +11,7 @@ The Python distribution and CLI report `2.0.0b1`. This prerelease targets Python
 
 ### Recovery and integrations
 
+- If concurrent creation of a POSIX lock reports a missing file, retry once on the same pinned directory. The second open requires an existing regular file and refuses symlinks.
 - Review operations that share a logical task exclude concurrent review and recovery. An interrupted dispatch with an unknown outcome blocks retries until reconciled.
 - The [maintenance API](docs/recovery-and-upgrades.md) can finish recording a verified, completed multi-part final review after a writer dies. It checks the journal, cached shard results and receipts before making changes. It does not send another request or sign off.
 - Human decisions, limited budget extensions and task succession preserve history. Trusted domain policies supply classification, checklists and validators. Isolated trials produce proposals for review.
