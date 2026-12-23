@@ -178,6 +178,6 @@ class ClaudeCliBackend(ReviewerBackend):
 
             try:
                 verdict_text = _extract_claude_verdict_text(proc.stdout)
-                return parse_review_verdict(verdict_text, security_cfg=security_cfg)
+                return parse_review_verdict(verdict_text, security_cfg=security_cfg, protocol_version=profile.review_protocol)
             except Exception as exc:
                 raise ReviewerExecutionError(f"Claude CLI returned invalid verdict JSON: {exc}") from exc

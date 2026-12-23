@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from ..config import DualGateConfig, active_profile_config, load_config, recipient_id
+from ..admission import Admission
 from ..i18n import NEGATED_PAUSE_RE, USER_PAUSE_RE
 from ..policy import (
     is_hard_forbidden_path,
@@ -19,7 +20,7 @@ from ..policy import (
     normalize_rel_path,
     path_matches_scope,
 )
-from ..report import next_action_hint
+from ..report import task_guidance
 from ..router import route_prompt
 from ..scheduler import verify_active_lease
 from ..state import (
@@ -49,7 +50,7 @@ WORKER_SHELL_EXPANSION_RE = re.compile(r"[$%~*?{}\[\]!()]")
 REDIR_TARGET_RE = re.compile(r"(?:^|[\s;&|])(?:\d*>>?)\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|<>]+))")
 WORKER_SAFE_READ_CMDS = frozenset({"cat", "head", "tail", "wc", "ls", "stat", "grep", "rg", "diff", "cmp", "file", "findstr"})
 WORKER_FORBIDDEN_CLI_RE = re.compile(
-    r"(?i)\bdualgate\b.*\b(?:begin|write-plan|write-response|set-ac|plan-review|final-review|authorize|validate|profile\s+use|init|resume|health\s+--probe|register-worker|schedule-init|verify-node|rework-node|accept|arbitrate|pause|reconcile)\b"
+    r"(?i)\bdualgate\b.*\b(?:begin|write-plan|write-response|set-ac|plan-review|final-review|authorize|validate|profile\s+use|init|resume|health\s+--probe|register-worker|schedule-init|verify-node|rework-node|accept|arbitrate|pause|reconcile|request-extension|grant-extension|adjudicate|re-evaluate|supersede|retire|trial)\b"
 )
 PRE_APPROVAL_PHASES = frozenset({"CREATED", "PLANNING", "PLAN_REVIEW", "REPLAN", "WAITING_AUTHORIZATION"})
 
@@ -983,7 +984,8 @@ class HookCore:
         if unfinished:
             lines.append(f"- Unfinished tasks ({len(unfinished)}); resume rather than duplicating:")
             for item in unfinished[:5]:
-                lines.append(f"  * {item['task_id']} [L{item['level']} | {item['phase']}] -> {next_action_hint(item['phase'], item['task_id'], int(item['level']))}")
+                hint = task_guidance(self.runs_dir, item["phase"], item, item)["next_action"]
+                lines.append(f"  * {item['task_id']} [L{item['level']} | {item['phase']}] -> {hint}")
         return HookDecision(action="inject", system_message="\n".join(lines))
 
     def on_prompt_submit(self, ev: HookEvent) -> HookDecision:
@@ -1006,9 +1008,10 @@ class HookCore:
         active = self._active_task_for_session(role)
         if active:
             tid, t, s = active
+            hint = task_guidance(self.runs_dir, s["phase"], t, s)["next_action"]
             return HookDecision(
                 action="inject",
-                system_message=f"[DualGate Active Task] {tid} [L{t['level']} | {s['phase']}] -> {next_action_hint(s['phase'], tid, int(t['level']))}",
+                system_message=f"[DualGate Active Task] {tid} [L{t['level']} | {s['phase']}] -> {hint}",
             )
         if route["should_create_task"]:
             return HookDecision(
@@ -1018,6 +1021,8 @@ class HookCore:
         return HookDecision(action="noop")
 
     def on_pre_tool_use(self, ev: HookEvent) -> HookDecision:
+        if ev.tool_kind != "READ_FS" and Admission(self.runs_dir).snapshot()["mode"] != "open":
+            return HookDecision(action="deny", reason="Maintenance in progress")
         role = self._detect_role(ev)
         if role.get("binding_conflict"):
             return HookDecision(action="deny", reason="Worker session header conflict; refusing rebinding")
@@ -1181,6 +1186,9 @@ class HookCore:
         tid, t, s = active
         if s.get("user_paused") or s["phase"] in ("DONE", "BLOCKED", "WAITING_AUTHORIZATION"):
             return HookDecision(action="allow")
+        guidance = task_guidance(self.runs_dir, s["phase"], t, s)
+        if guidance["block_reason"]:
+            return HookDecision(action="allow")
         tdir = task_dir_for(tid, self.runs_dir)
         with file_lock(tdir / ".lock"):
             st = read_json(tdir / "state.json")
@@ -1192,5 +1200,5 @@ class HookCore:
             write_json(tdir / "state.json", st)
         return HookDecision(
             action="continue",
-            reason=f"DualGate task {tid} is unfinished ({s['phase']}). Next step: {next_action_hint(s['phase'], tid, int(t['level']))}",
+            reason=f"DualGate task {tid} is unfinished ({s['phase']}). Next step: {guidance['next_action']}",
         )

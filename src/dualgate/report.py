@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from .config import DualGateConfig, active_profile_config, recipient_id
-from .governance import check_stall_status, get_logical_task, resolve_task_logical_id
+from .governance import (
+    check_stall_status, get_logical_task, is_lt_globally_exhausted, resolve_task_logical_id, review_budget_status,
+)
 from .state import compute_effective_state, list_tasks, read_json
 
 
 def next_action_hint(phase: str, task_id: str, level: int) -> str:
     hints = {
+        "RETIRED": f"Task retired. Keep its historical record ({task_id})",
+        "SUPERSEDED": f"Continue with the recorded successor ({task_id})",
         "CREATED": f"Write plan.md and acceptance_criteria.json, then run plan-review ({task_id})",
         "PLANNING": f"Complete plan.md and run plan-review ({task_id})",
         "PLAN_REVIEW": f"Await independent plan review verdict ({task_id})",
@@ -26,6 +31,40 @@ def next_action_hint(phase: str, task_id: str, level: int) -> str:
         "WAITING_AUTHORIZATION": f"Preview generated; record explicit 6-field outbound authorization ({task_id})",
     }
     return hints.get(phase, f"Inspect status {task_id}")
+
+
+def task_guidance(runs_dir: Path, phase: str, task: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Keep CLI status, the progress board and host reminders on the same admission rules."""
+    tid, level = task["task_id"], int(task["level"])
+    lt_id = resolve_task_logical_id(runs_dir, tid, task)
+    lt = get_logical_task(runs_dir, lt_id) if lt_id else None
+    stage = ""
+    if level >= 2:
+        if phase in ("CREATED", "PLANNING", "REPLAN"):
+            stage = "plan"
+        elif phase in ("VALIDATING", "FIX", "STALE"):
+            stage = "final"
+        elif phase == "WAITING_AUTHORIZATION":
+            stage = str(state.get("pending_review_stage") or "")
+    budget = review_budget_status(lt, stage) if lt else {}
+    reason = budget.get("block_reason", "")
+    if stage and lt_id and not lt:
+        reason = f"Logical task not found: {lt_id}"
+    hint = next_action_hint(phase, tid, level)
+    if state.get("user_paused"):
+        hint = f"Paused. Wait for explicit resumption ({tid})"
+    elif reason:
+        if lt and lt.get("pending_calls"):
+            hint = f"{reason}. Check pending calls before any retry ({tid})"
+        else:
+            hint = f"{reason}. Request human review or pause ({tid})"
+    elif phase == "VALIDATING" and state.get("validation_stale"):
+        hint = f"Run formal validation on the current plan and deliverables ({tid})"
+    return {
+        "logical_task_id": lt_id, "logical_budget_exhausted": is_lt_globally_exhausted(lt) if lt else False,
+        "review_budget": budget, "block_reason": reason or state.get("block_reason", ""),
+        "next_action": hint, "deferred_count": len(lt.get("deferred_suggestions", [])) if lt else 0,
+    }
 
 
 def format_progress_board(task_dir: Path, cfg: DualGateConfig | None = None) -> str:
@@ -47,16 +86,21 @@ def format_progress_board(task_dir: Path, cfg: DualGateConfig | None = None) -> 
         f"[Level] {task_obj['level']}",
         f"[Phase] {phase}" + (" [PAUSED]" if state_obj.get("user_paused") else ""),
     ]
-    lt_id = resolve_task_logical_id(task_dir.parent, task_obj["task_id"], task_obj)
-    if lt_id and (lt := get_logical_task(task_dir.parent, lt_id)):
-        lim = lt.get("limits", {})
+    guidance = task_guidance(task_dir.parent, phase, task_obj, state_obj)
+    lt_id, budget = guidance["logical_task_id"], guidance["review_budget"]
+    if budget:
+        quotas = []
+        for key in ("plan", "final", "total", "rework"):
+            item = budget[key]
+            label = " (at limit)" if item["at_limit"] else ""
+            quotas.append(f"{key.title()} {item['used']}/{item['limit']}{label}")
+        duration = budget["duration_s"]
         lines.append(
             f"[Logical] {lt_id} ({task_obj.get('attempt_id', 'attempt-1')}) | "
-            f"Reviews {lt.get('cumulative_review_count', 0)}/{lim.get('max_total_reviews', 4)} | "
-            f"Rework {lt.get('cumulative_rework_count', 0)}/{lim.get('max_auto_reworks', 2)} | "
-            f"Duration {lt.get('cumulative_review_duration', 0.0):.1f}s/{lim.get('max_review_duration_s', 900.0):.0f}s | "
-            f"Deferred P2/P3 {len(lt.get('deferred_suggestions', []))}"
+            f"Duration {duration['used']:.1f}s/{duration['limit']:.0f}s | "
+            f"Deferred P2/P3 {guidance['deferred_count']}"
         )
+        lines.append("[Budget] " + " | ".join(quotas))
         st = check_stall_status(task_dir.parent, lt_id)
         if st.get("stalled"):
             lines.append(st["report"])
@@ -83,7 +127,7 @@ def format_progress_board(task_dir: Path, cfg: DualGateConfig | None = None) -> 
         ftext = "STALE (re-review required)" if phase == "STALE" else (f"{fl.get('verdict')} (round {state_obj['final_rounds']})" if fl else "Pending")
         lines.append(f"{'Final Review':<20}{ftext}")
     lines.append(f"{'Sign-Off':<20}{'DONE' if phase == 'DONE' else 'Pending'}")
-    lines.append(f"{'Next Action':<20}{next_action_hint(phase, task_obj['task_id'], int(task_obj['level']))}")
+    lines.append(f"{'Next Action':<20}{guidance['next_action']}")
     return "\n".join(lines)
 
 

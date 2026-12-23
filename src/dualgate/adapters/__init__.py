@@ -16,8 +16,11 @@ class TaskAdapter:
     final_checklist: list[str] = field(default_factory=list)
     require_nonzero_tests: bool = False
 
-    def collect_domain_context(self, workspace_root: Path, write_scope: list[str]) -> dict[str, Any]:
-        return {"adapter": self.task_type, "checklist": list(self.plan_checklist)}
+    def collect_domain_context(self, workspace_root: Path, write_scope: list[str], *, stage: str) -> dict[str, Any]:
+        if stage not in ("plan", "final"):
+            raise ValueError("Expected an explicit plan or final review stage")
+        checklist = self.plan_checklist if stage == "plan" else self.final_checklist
+        return {"adapter": self.task_type, "checklist": list(checklist)}
 
     def default_validation_commands(self, adapters_cfg: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         cfg_entry = (adapters_cfg or {}).get(self.task_type) or {}

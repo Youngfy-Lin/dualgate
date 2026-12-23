@@ -316,6 +316,6 @@ class CodexCliBackend(ReviewerBackend):
                 raise ReviewerExecutionError(f"Codex CLI failed (rc={proc.returncode}): {safe_400}")
 
             try:
-                return parse_review_verdict(proc.stdout, security_cfg=security_cfg)
+                return parse_review_verdict(proc.stdout, security_cfg=security_cfg, protocol_version=profile.review_protocol)
             except Exception as exc:
                 raise ReviewerExecutionError(f"Codex CLI returned invalid verdict JSON: {exc}") from exc

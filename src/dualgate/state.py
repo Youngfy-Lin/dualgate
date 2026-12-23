@@ -13,6 +13,8 @@ import time
 from typing import Any, Callable, Iterable, Iterator
 
 from . import policy as _policy
+from .contracts import require_formal_validation
+from .review_protocol import LEGACY_PROTOCOL, task_protocol, validate_protocol
 from .policy import (
     SecurityViolationError, _emit_hook, _posix_pinned_parent, _use_posix, atomic_write, canonical_json,
     is_symlink_or_reparse, normalize_rel_path, require, safe_append_line, safe_hash_scope_anchored,
@@ -24,6 +26,7 @@ _Hk = Callable[..., None] | None
 ALL_STATES = (
     "CREATED", "PLANNING", "PLAN_REVIEW", "REPLAN", "READY", "EXECUTING", "VALIDATING",
     "FINAL_REVIEW", "FIX", "AWAIT_SIGNOFF", "DONE", "BLOCKED", "STALE", "WAITING_AUTHORIZATION",
+    "RETIRED", "SUPERSEDED",
 )
 MAX_REVIEW_ROUNDS = 2
 MAX_NO_NEW_EVIDENCE_ROUNDS = 2
@@ -78,8 +81,14 @@ def file_lock(lock_path: Path | str, timeout_s: float = 5.0, *, trusted_root: Pa
     if _use_posix(_posix_ops):
         with _posix_pinned_parent(lock_path, trusted_root=trusted_root, create_dirs=True, _hook=_hook, _posix_ops=_posix_ops) as (pfd, leaf, ops):
             _emit_hook(_hook, "before_lock_open", leaf=leaf, parent_fd=pfd)
+            flags = ops.O_RDWR | ops.O_NOFOLLOW
             try:
-                fd = ops.open(leaf, ops.O_CREAT | ops.O_RDWR | ops.O_NOFOLLOW, 0o600, dir_fd=pfd)
+                try:
+                    fd = ops.open(leaf, flags | ops.O_CREAT, 0o600, dir_fd=pfd)
+                except FileNotFoundError:
+                    # Concurrent first opens on macOS can report ENOENT. Only join
+                    # an existing lock under the same pinned parent on retry.
+                    fd = ops.open(leaf, flags, dir_fd=pfd)
             except OSError as exc:
                 raise SecurityViolationError(f"Unsafe POSIX lock {leaf!r}: {exc}") from exc
             locked = False
@@ -178,7 +187,15 @@ def append_audit(task_dir: Path, event: str, details: dict[str, Any] | None = No
 
 def compute_plan_binding(task_dir: Path) -> str:
     ac = read_json(task_dir / "acceptance_criteria.json") if (task_dir / "acceptance_criteria.json").is_file() else []
-    return sha256_text(canonical_json({"plan_md": read_text_if_exists(task_dir / "plan.md"), "acceptance_criteria": ac}))
+    binding = {"plan_md": read_text_if_exists(task_dir / "plan.md"), "acceptance_criteria": ac}
+    task_path = task_dir / "task.json"
+    task = read_json(task_path) if task_path.is_file() else {}
+    protocol = task_protocol(task)
+    if task.get("domain"):
+        binding["domain"] = task["domain"]
+    if protocol != LEGACY_PROTOCOL:
+        binding["review_protocol"] = protocol
+    return sha256_text(canonical_json(binding))
 
 
 def compute_scope_fingerprint(ws_root: Path | str, scopes: Iterable[str], expected_real_root: str = "", *, _hook: _Hk = None, _posix_ops: Any = None) -> str:
@@ -194,8 +211,11 @@ def init_task_files(
     non_goals: list[str], risk_flags: list[str], adapter_name: str, workspace_root: Path,
     conversation_id: str = "", default_ac: list[dict[str, Any]] | None = None, runs_dir: Path | None = None,
     logical_task_id: str = "", parent_task_id: str = "", attempt_id: str = "attempt-1", profile_name: str = "standard",
+    review_protocol: str = LEGACY_PROTOCOL,
+    domain: dict[str, Any] | None = None,
     _hook: Callable[..., None] | None = None,
 ) -> Path:
+    validate_protocol(review_protocol)
     require(bool(TASK_ID_RE.fullmatch(task_id or "")), f"Invalid task_id: {task_id!r}")
     root = ensure_runs_root(runs_dir, _hook=_hook)
     d = root / task_id
@@ -206,6 +226,8 @@ def init_task_files(
     write_json(d / "task.json", {
         "task_id": task_id, "logical_task_id": logical_task_id, "parent_task_id": parent_task_id,
         "attempt_id": attempt_id, "task_type": task_type, "level": int(level), "profile_name": profile_name,
+        "review_protocol": review_protocol,
+        **({"domain": domain} if domain else {}),
         "sanitized_goal": sanitized_goal, "original_objective": sanitized_goal, "write_scope": norm_scope,
         "non_goals": list(non_goals), "risk_flags": sorted(set(risk_flags)), "adapter_name": adapter_name,
         "workspace_root": str(ws_real), "trusted_workspace_real_root": str(ws_real),
@@ -240,8 +262,15 @@ def compute_effective_state(task_dir: Path) -> tuple[str, dict[str, Any], dict[s
     cur_plan, cur_deliv = compute_plan_binding(task_dir), compute_deliverable_fingerprint(ws, t.get("write_scope", []), s.get("affected_files", []), expected_real_root=exp)
     s["plan_binding_sha256"], s["deliverable_sha256"] = cur_plan, cur_deliv
     val = read_json(task_dir / "validation.json") if (task_dir / "validation.json").is_file() else {}
-    s["validation_stale"] = not (val.get("status") == "PASS" and val.get("validated_sha256") == cur_deliv)
+    try:
+        require_formal_validation(t, val, cur_deliv, plan_binding_sha256=cur_plan)
+    except ValueError:
+        s["validation_stale"] = True
+    else:
+        s["validation_stale"] = False
     approved = str(s.get("approved_plan_sha256") or "")
+    if phase in ("RETIRED", "SUPERSEDED"):
+        return phase, t, s
     if int(t.get("level", 2)) >= 2 and approved and approved != cur_plan and phase not in ("DONE", "BLOCKED"): return "REPLAN", t, s
     if phase == "AWAIT_SIGNOFF" and s.get("final_reviewed_sha256") and s["final_reviewed_sha256"] != cur_deliv: return "STALE", t, s
     if phase == "DONE" and s.get("accepted_sha256") and s["accepted_sha256"] != cur_deliv: return "STALE", t, s
@@ -253,11 +282,12 @@ def list_tasks(runs_dir: Path | None = None, *, include_done: bool = True) -> li
     for c in sorted(ensure_runs_root(runs_dir).iterdir()):
         if c.is_dir() and not c.name.startswith("_") and (c / "task.json").is_file():
             eff, t, s = compute_effective_state(c)
-            if include_done or eff != "DONE":
+            if include_done or eff not in ("DONE", "RETIRED", "SUPERSEDED"):
                 rows.append({
                     "task_id": t["task_id"], "logical_task_id": t.get("logical_task_id", ""),
                     "task_type": t["task_type"], "level": t["level"], "profile_name": t.get("profile_name", "standard"),
                     "phase": eff, "stored_phase": s["phase"], "sanitized_goal": t["sanitized_goal"],
+                    "pending_review_stage": s.get("pending_review_stage", ""), "validation_stale": s["validation_stale"],
                     "user_paused": bool(s.get("user_paused", False)), "updated_at": s.get("updated_at", ""),
                 })
     return rows

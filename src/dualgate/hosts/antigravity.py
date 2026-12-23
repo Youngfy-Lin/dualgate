@@ -137,12 +137,35 @@ def _tool_kind(name: str) -> str:
 
 
 def handle_antigravity_event(core: HookCore, event: str, payload: dict[str, Any]) -> dict[str, Any]:
-    tool_name = str(payload.get("toolName") or payload.get("tool_name") or "")
-    raw_args = payload.get("toolArgs")
-    if raw_args is None:
-        raw_args = payload.get("parameters")
-    if raw_args is None:
-        raw_args = payload.get("toolInput")
+    tool_call = payload.get("toolCall")
+    if "toolCall" in payload and event in ("PreToolUse", "PostToolUse"):
+        if (
+            not isinstance(tool_call, dict)
+            or not isinstance(tool_call.get("name"), str)
+            or not tool_call["name"].strip()
+            or tool_call["name"] != tool_call["name"].strip()
+            or not isinstance(tool_call.get("args"), dict)
+        ):
+            if event == "PreToolUse":
+                return {"decision": "deny", "reason": "Malformed Antigravity toolCall payload"}
+            return {}
+        call_name = tool_call["name"]
+        call_args = tool_call["args"]
+        if any(payload.get(k) not in (None, call_name) for k in ("toolName", "tool_name")) or any(
+            payload.get(k) not in (None, call_args) for k in ("toolArgs", "parameters", "toolInput")
+        ):
+            if event == "PreToolUse":
+                return {"decision": "deny", "reason": "Ambiguous Antigravity toolCall fields"}
+            return {}
+        tool_name = call_name
+        raw_args: Any = call_args
+    else:
+        tool_name = str(payload.get("toolName") or payload.get("tool_name") or "")
+        raw_args = payload.get("toolArgs")
+        if raw_args is None:
+            raw_args = payload.get("parameters")
+        if raw_args is None:
+            raw_args = payload.get("toolInput")
     tool_args = raw_args if isinstance(raw_args, dict) else {}
     cwd = str(payload.get("cwd") or "")
     targets, incomplete = _extract_paths(tool_name, raw_args, cwd)
@@ -156,6 +179,7 @@ def handle_antigravity_event(core: HookCore, event: str, payload: dict[str, Any]
         target_extraction_incomplete=incomplete,
         command=str(tool_args.get("CommandLine") or tool_args.get("command") or ""),
         termination_reason=str(payload.get("terminationReason") or ""),
+        stop_hook_active=bool(payload.get("continuationActive", False)),
         cwd=cwd,
     )
 

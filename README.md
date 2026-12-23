@@ -1,8 +1,20 @@
 # DualGate
 
+**v2.0.0-beta.1** · Python package `2.0.0b1` · Python 3.10+ · MIT
+
 DualGate helps teams using coding agents agree on a plan before editing and sign off on the files that passed validation. The implementation agent and an independent reviewer work from the same scope and acceptance criteria. A person checks what will leave the workspace at each review.
 
-**Start locally** with the [offline demo](#try-it-offline). To create your own plan, [install the CLI](#install-and-explore-the-cli) and [print a draft](#draft-a-plan). See the [1.1.0 changes](CHANGELOG.md) and [security boundaries](SECURITY.md).
+**Start locally** with the [offline demo](#try-it-offline). To create your own plan, [install the CLI](#install-and-explore-the-cli) and [print a draft](#draft-a-plan). See the [Beta 1 changes](CHANGELOG.md) and [security boundaries](SECURITY.md).
+
+## Upgrading from 1.x
+
+Install this beta in a separate environment. Test an existing workflow on a copy of its state before changing the installation that owns the live ledger. Keep a backup and stop writers before changing versions. Never roll a ledger back over a review charge.
+
+- **Adapter API change.** Callers and overrides of `TaskAdapter.collect_domain_context` must supply the keyword-only `stage`. Use `stage="plan"` for the proposed work and `stage="final"` for the deliverables. The two checklists can differ.
+- **Existing records.** Review protocol 2.2 remains the default. Opt new tasks into [protocol 2.3](docs/structured-review.md) for version-bound P1 evidence. The package version and review protocol evolve independently.
+- **Recovery.** Run `dualgate explain TASK` before retrying a review. Read [recovery and upgrade rehearsals](docs/recovery-and-upgrades.md) for uncertain dispatches, constrained human decisions and the limits of the maintenance API.
+
+For a source tour, start with the [package map](src/dualgate/README.md), [offline tests](tests/README.md) and [release checks](scripts/README.md).
 
 ## Try it offline
 
@@ -50,6 +62,12 @@ The table shows examples with default settings. `route` classifies a request wit
 
 For L2 and L3, changing the approved plan requires a new plan review. If you edit a reviewed file while waiting for sign-off, the task becomes `STALE`. Validate the new files and repeat the final review before accepting. Reviewers account for the files they examined. A single approval can cover multiple previewed shards, and review budgets apply across attempts.
 
+Use `status` to inspect `review_budget` and `next_action`. A task with two plan reviews used out of two may still have two final reviews available. The remaining final reviews cannot fund another plan review. If the stage is exhausted, pause and request a human review of the existing record. If a review call is pending, check its outcome before using `reconcile`.
+
+Formal validation applies to the exact plan, acceptance criteria and deliverable snapshot. Run validation again if status reports stale evidence. A recorded test count must agree with the successful runner checks.
+
+The default review protocol is 2.2. See [structured P1 review](docs/structured-review.md) to opt new tasks into protocol 2.3 and verify closure against the exact reviewed version.
+
 ## Install and explore the CLI
 
 From a checkout, run `python -m pip install .` in a Python 3.10+ environment. For development, use the editable install below. The build requires setuptools 77.0.3 or later. The runtime has no third-party Python dependencies.
@@ -63,7 +81,7 @@ python -B -m dualgate profile list
 python -B -m dualgate profile show standard
 ```
 
-The installation also exposes the `dualgate` command. To run from a checkout without installation, set `PYTHONPATH` in the current shell before using `python -B -m dualgate`. Use `export PYTHONPATH="$PWD/src"` in Bash or `$env:PYTHONPATH = (Resolve-Path ./src).Path` in PowerShell.
+Both version commands print `dualgate 2.0.0b1` for this checkout. The installation also exposes the `dualgate` command. To run from a checkout without installation, set `PYTHONPATH` in the current shell before using `python -B -m dualgate`. Use `export PYTHONPATH="$PWD/src"` in Bash or `$env:PYTHONPATH = (Resolve-Path ./src).Path` in PowerShell.
 
 ## Draft a plan
 
@@ -125,6 +143,8 @@ python -B -m dualgate init --host all --target . --dry-run
 The installer reports missing ignores and leaves Git settings unchanged. The generated pre-commit hook requires `sh` and a `python` on `PATH` that can import DualGate. Check `git config --get core.hooksPath` and any existing hooks first. To opt into the generated directory, run `git config --local core.hooksPath .githooks` in that project, or integrate the check with the existing hook. For a standalone MCP client use `python -B -m dualgate mcp-serve` with the project as its working directory.
 
 ## Contribute
+
+For repository navigation, start with the [source tree](src/README.md), [workflow guides](docs/README.md), [examples](examples/README.md) and [CI index](.github/INDEX.md).
 
 ```sh
 python -B scripts/audit_public_release.py --root .

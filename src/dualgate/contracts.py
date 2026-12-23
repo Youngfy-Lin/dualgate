@@ -69,17 +69,39 @@ def parse_acceptance_ledger(raw_text: str, ac_rows: list[dict[str, Any]] | None 
     return parsed_lines
 
 
-def require_formal_validation(task: dict[str, Any], validation: dict[str, Any], snapshot: str) -> None:
+def require_formal_validation(task: dict[str, Any], validation: dict[str, Any], snapshot: str,
+                              *, plan_binding_sha256: str) -> None:
     """Recheck saved evidence before either final review or sign-off, including older runs."""
     require(
         validation.get("mode") == "formal" and validation.get("status") == "PASS"
-        and validation.get("validated_sha256") == snapshot
-        and not validation.get("skipped_mandatory_checks"),
+        and bool(snapshot) and validation.get("validated_sha256") == snapshot
+        and validation.get("skipped_mandatory_checks") == [],
         "Formal validation must PASS on the exact current deliverable version",
     )
+    require(bool(plan_binding_sha256) and validation.get("plan_binding_sha256") == plan_binding_sha256,
+            "Repeat validation on the current plan and acceptance criteria")
+    names, checks = validation.get("mandatory_check_names"), validation.get("checks")
+    require(isinstance(names, list) and "deliverable_content_audit" in names
+            and all(isinstance(n, str) and n.strip() for n in names)
+            and isinstance(checks, list)
+            and all(isinstance(c, dict) and isinstance(c.get("name"), str) for c in checks),
+            "Missing mandatory validation evidence")
+    # The runner records PASS only when every command succeeded, including optional ones.
+    mandatory = {c["name"] for c in checks if c.get("is_mandatory") is True}
+    require(set(task.get("domain", {}).get("required_checks", [])) <= mandatory,
+            "Missing domain validation evidence")
+    require(mandatory == set(names)
+            and all(c.get("status") == "PASS" and type(c.get("returncode")) is int
+                    and c["returncode"] == 0 for c in checks),
+            "Incomplete or failed mandatory validation check")
     if get_adapter(task["task_type"]).require_nonzero_tests:
         count = validation.get("total_test_cases")
-        require(type(count) is int and count > 0, "Repeat validation with at least one verified test")
+        internal = {"deliverable_content_audit", "nonzero_test_cases_gate", "snapshot_immutability_gate"}
+        observed = [c.get("test_count") for c in checks
+                    if c.get("runner_verified") is True and c["name"] not in internal]
+        require("nonzero_test_cases_gate" in mandatory and type(count) is int and count > 0
+                and all(type(n) is int and n > 0 for n in observed) and count == sum(observed),
+                "Repeat validation with at least one verified test")
 
 
 def evaluate_acceptance_gate(
@@ -105,7 +127,8 @@ def evaluate_acceptance_gate(
     else:
         require(phase in ("READY", "EXECUTING", "VALIDATING", "AWAIT_SIGNOFF"), f"Phase {phase} cannot be accepted")
 
-    require_formal_validation(task_obj, val_obj, cur_sha)
+    from .state import compute_plan_binding
+    require_formal_validation(task_obj, val_obj, cur_sha, plan_binding_sha256=compute_plan_binding(task_dir))
 
     active_workers = [wid for wid, w in (state_obj.get("workers") or {}).items() if w.get("status") != "completed"]
     require(not active_workers, f"Active unfinished workers block sign-off: {', '.join(sorted(active_workers))}")

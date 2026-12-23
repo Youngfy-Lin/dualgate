@@ -17,7 +17,7 @@ def check_installed() -> None:
     from importlib.metadata import distribution
 
     import dualgate
-    from dualgate.orchestrator import SCHEMA_PATH
+    from dualgate.orchestrator import SCHEMA_PATH, STRUCTURED_SCHEMA_PATH
 
     dist = distribution("dualgate")
     if not Path(dualgate.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
@@ -31,6 +31,8 @@ def check_installed() -> None:
         raise RuntimeError("Expected the MIT license in the wheel")
     if "reviewed_files" not in json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))["required"]:
         raise RuntimeError("Missing or invalid review schema")
+    if "p1_resolutions" not in json.loads(STRUCTURED_SCHEMA_PATH.read_text(encoding="utf-8"))["required"]:
+        raise RuntimeError("Missing or invalid structured review schema")
     print(dist.version)
 
 
